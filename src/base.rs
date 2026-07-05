@@ -119,7 +119,7 @@ pub(crate) fn codegen_fn<'tcx>(
 
     tcx.prof.generic_activity("codegen clif ir").run(|| codegen_fn_body(&mut fx, start_block));
     fx.bcx.seal_all_blocks();
-    fx.bcx.finalize();
+    fx.bcx.finalize(target_config);
 
     // Recover all necessary data from fx, before accessing func will prevent future access to it.
     let symbol_name = fx.symbol_name;

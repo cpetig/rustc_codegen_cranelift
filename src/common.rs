@@ -262,7 +262,7 @@ pub(crate) fn create_wrapper_function(
 
         bcx.ins().return_(&results);
         bcx.seal_all_blocks();
-        bcx.finalize();
+        bcx.finalize(module.target_config());
     }
     module.define_function(wrapper_func_id, &mut ctx).unwrap();
 }

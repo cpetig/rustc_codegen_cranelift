@@ -251,7 +251,7 @@ impl UnwindContext {
 
             let use_section_symbol = product.object.format() != object::BinaryFormat::MachO;
             for reloc in &eh_frame.0.relocs {
-                product.add_debug_reloc(&section_map, &section_id, reloc, use_section_symbol);
+                //product.add_debug_reloc(&section_map, &section_id, reloc, use_section_symbol);
             }
         }
     }
