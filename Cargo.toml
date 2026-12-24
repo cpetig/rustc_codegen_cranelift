@@ -8,16 +8,16 @@ crate-type = ["dylib"]
 
 [dependencies]
 # These have to be in sync with each other
-cranelift-codegen = { version = "0.139.0", default-features = false, features = ["std", "timing", "unwind", "all-native-arch"] }
-cranelift-frontend = { version = "0.139.0" }
-cranelift-module = { version = "0.139.0" }
-cranelift-native = { version = "0.139.0" }
-cranelift-jit = { version = "0.139.0", optional = true }
-cranelift-object = { version = "0.139.0", default-features = false }
-wasmtime-internal-jit-debug = { version = "52.0.0", features = ["gdb_jit_int"], optional = true }
+cranelift-codegen = { path = "../wasmtime.restack/cranelift/codegen", default-features = false, features = ["std", "timing", "unwind", "all-native-arch"] }
+cranelift-frontend = { path = "../wasmtime.restack/cranelift/frontend" }
+cranelift-module = { path = "../wasmtime.restack/cranelift/module" }
+cranelift-native = { path = "../wasmtime.restack/cranelift/native" }
+cranelift-jit = { path = "../wasmtime.restack/cranelift/jit", optional = true }
+cranelift-object = { path = "../wasmtime.restack/cranelift/object", default-features = false }
+wasmtime-internal-jit-debug = { path = "../wasmtime.restack/crates/jit-debug", features = ["gdb_jit_int"], optional = true }
 target-lexicon = "0.13"
-gimli = { version = "0.33", default-features = false, features = ["write"] }
-object = { version = "0.40.0", default-features = false, features = ["std", "read_core", "write", "archive", "coff", "elf", "macho", "pe"] }
+gimli = { version = "0.34", default-features = false, features = ["write"] }
+object = { version = "0.41", default-features = false, features = ["std", "read_core", "write", "archive", "coff", "elf", "macho", "pe"] }
 
 indexmap = "2.0.0"
 libloading = { version = "0.9.0", optional = true }

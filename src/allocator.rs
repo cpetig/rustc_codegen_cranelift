@@ -40,8 +40,7 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>, module: &mut dyn Module, methods: &[Alloc
         let sig = Signature {
             call_conv: module.target_config().default_call_conv,
             params: arg_tys.iter().cloned().map(AbiParam::new).collect(),
-            returns: output.into_iter().map(AbiParam::new).collect(),
-        };
+            returns: output.into_iter().map(AbiParam::new).collect(), ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) };
         crate::common::create_wrapper_function(
             module,
             sig,
@@ -54,8 +53,7 @@ pub(crate) fn codegen(tcx: TyCtxt<'_>, module: &mut dyn Module, methods: &[Alloc
         let sig = Signature {
             call_conv: module.target_config().default_call_conv,
             params: vec![],
-            returns: vec![],
-        };
+            returns: vec![], ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) };
         let func_id = module
             .declare_function(
                 &mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE),

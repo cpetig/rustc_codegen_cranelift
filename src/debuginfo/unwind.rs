@@ -81,8 +81,7 @@ impl UnwindContext {
                                 AbiParam::new(module.target_config().pointer_type()),
                             ],
                             returns: vec![AbiParam::new(types::I32)],
-                            call_conv: module.target_config().default_call_conv,
-                        },
+                            call_conv: module.target_config().default_call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) },
                     )
                     .unwrap();
 

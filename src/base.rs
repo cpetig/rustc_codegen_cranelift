@@ -169,6 +169,10 @@ pub(crate) fn compile_fn(
     context.clear();
     context.func = codegened_func.func;
 
+    if crate::optimize::soft_f64::needs_soft_f64(module) {
+        crate::optimize::soft_f64::soft_f64(module, &mut context.func);
+    }
+
     #[cfg(false)]
     let _clif_guard = {
         let isa = module.isa();
@@ -1154,8 +1158,7 @@ fn codegen_panic_inner<'tcx>(
     let sig = Signature {
         params: args.iter().map(|&arg| AbiParam::new(fx.bcx.func.dfg.value_type(arg))).collect(),
         returns: vec![],
-        call_conv: fx.target_config.default_call_conv,
-    };
+        call_conv: fx.target_config.default_call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) };
     let func_id = fx.module.declare_function(symbol_name, Linkage::Import, &sig).unwrap();
     let func_ref = fx.module.declare_func_in_func(func_id, fx.bcx.func);
     if fx.clif_comments.enabled() {

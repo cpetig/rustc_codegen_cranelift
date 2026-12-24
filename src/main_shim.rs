@@ -63,8 +63,7 @@ pub(crate) fn maybe_create_entry_wrapper(
                 tcx.sess,
                 tcx.sess.target.options.entry_abi,
                 m.target_config().default_call_conv,
-            ),
-        };
+            ), ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) };
 
         let entry_name = tcx.sess.target.options.entry_name.as_ref();
         let cmain_func_id = match m.declare_function(entry_name, Linkage::Export, &cmain_sig) {

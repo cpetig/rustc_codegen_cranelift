@@ -387,7 +387,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         );
         debug_assert!(align.is_power_of_two(), "alignment must be a power of two (align={align})");
 
-        let abi_align = if self.tcx.sess.target.arch == Arch::S390x { 8 } else { 16 };
+        let abi_align = if matches!(self.tcx.sess.target.arch, Arch::S390x | Arch::Arm) { 8 } else { 16 };
         // Cranelift can only guarantee alignment up to the ABI alignment provided by the target.
         // If the requested alignment is less than the abi_align it can be used directly.
         if align <= abi_align {

@@ -1248,8 +1248,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
             let f_sig = fx.bcx.func.import_signature(Signature {
                 call_conv: fx.target_config.default_call_conv,
                 params: vec![AbiParam::new(pointer_ty(fx.tcx))],
-                returns: vec![],
-            });
+                returns: vec![], ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) });
 
             if cfg!(not(feature = "unwinding"))
                 || fx.tcx.sess.panic_strategy() == PanicStrategy::Abort
@@ -1268,8 +1267,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
                         AbiParam::new(pointer_ty(fx.tcx)),
                         AbiParam::new(pointer_ty(fx.tcx)),
                     ],
-                    returns: vec![],
-                });
+                    returns: vec![], ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) });
 
                 let fallthrough_block = fx.bcx.create_block();
                 let fallthrough_block_call = fx.bcx.func.dfg.block_call(fallthrough_block, &[]);

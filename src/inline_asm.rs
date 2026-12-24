@@ -923,8 +923,7 @@ fn call_inline_asm<'tcx>(
             &Signature {
                 call_conv: CallConv::SystemV,
                 params: vec![AbiParam::new(fx.pointer_type)],
-                returns: vec![],
-            },
+                returns: vec![], ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) },
         )
         .unwrap();
     let inline_asm_func = fx.module.declare_func_in_func(inline_asm_func, fx.bcx.func);

@@ -49,7 +49,7 @@ fn clif_sig_from_fn_abi<'tcx>(
     // Sometimes the first param is a pointer to the place where the return value needs to be stored.
     let params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
 
-    Signature { params, returns, call_conv }
+    Signature { params, returns, call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) }
 }
 
 pub(crate) fn conv_to_call_conv(
@@ -214,7 +214,7 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         returns: Vec<AbiParam>,
         args: &[Value],
     ) -> &[Value] {
-        let sig = Signature { params, returns, call_conv: self.target_config.default_call_conv };
+        let sig = Signature { params, returns, call_conv: self.target_config.default_call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) };
         let func_id = declare_import_function(self.tcx, self.module, name, &sig);
         let func_ref = self.module.declare_func_in_func(func_id, self.bcx.func);
         let call_inst = self.bcx.ins().call(func_ref, args);
@@ -967,6 +967,11 @@ pub(crate) fn lib_call_arg_param(tcx: TyCtxt<'_>, ty: Type, signedness: Signedne
                 _ => param,
             },
             (Arch::AArch64, _) => param,
+            // AAPCS: the caller extends sub-word arguments.
+            (Arch::Arm, _) => match signedness {
+                Signedness::Signed => param.sext(),
+                Signedness::Unsigned => param.uext(),
+            },
             (Arch::RiscV64, _) => match (ty, signedness) {
                 (types::I32, _) | (_, Signedness::Signed) => param.sext(),
                 _ => param.uext(),

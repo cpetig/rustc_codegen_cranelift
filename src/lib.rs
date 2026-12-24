@@ -179,6 +179,17 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 // AArch64 mandates Neon support
                 _ => vec![sym::neon],
             },
+            Arch::Arm => {
+                // ARMv7-A with VFP, or Cortex-M4F and later (`thumbv7em`, `thumbv8m`).
+                let mclass = sess.target.llvm_target.starts_with("thumbv7em")
+                    || sess.target.llvm_target.starts_with("thumbv7m")
+                    || sess.target.llvm_target.starts_with("thumbv8m");
+                let profile = if mclass { "mclass" } else { "aclass" };
+                ["fpregs", "vfp2", "v7", "v6t2", "v6k", "v6", "v5te", "thumb2", "dsp", profile]
+                    .into_iter()
+                    .map(Symbol::intern)
+                    .collect()
+            }
             _ => vec![],
         };
 
@@ -393,6 +404,19 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     if let Architecture::X86_64 = target_tuple.architecture {
         if sess.target.features.split(',').any(|feat| feat == "+cmpxchg16b") {
             isa_builder.enable("has_cmpxchg16b").unwrap();
+        }
+    }
+
+    if let Architecture::Arm(_) = target_tuple.architecture {
+        // Some targets, such as `thumbv7neon-unknown-linux-gnueabihf`, select Thumb code by a
+        // feature instead of the target tuple.
+        let has_feature = |name| sess.target.features.split(',').any(|feat| feat == name);
+        if has_feature("+thumb-mode") {
+            isa_builder.enable("thumb_mode").unwrap();
+        }
+        // The FPU of the Cortex-M4F and M33 only has single precision.
+        if has_feature("+vfp4d16sp") || has_feature("+fp-armv8d16sp") {
+            isa_builder.set("has_fp64", "false").unwrap();
         }
     }
 
