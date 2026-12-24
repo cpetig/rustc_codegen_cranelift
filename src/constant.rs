@@ -5,6 +5,8 @@ use std::cmp::Ordering;
 use cranelift_module::*;
 use rustc_const_eval::interpret::CTFE_ALLOC_SALT;
 use rustc_data_structures::fx::FxHashSet;
+use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+use rustc_hashes::Hash128;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{
     AllocId, GlobalAlloc, PointerArithmetic, Scalar, read_target_uint,
@@ -145,10 +147,10 @@ pub(crate) fn codegen_const_value<'tcx>(
                             fx.bcx.ins().iconst(fx.pointer_type, alloc.inner().align.bytes() as i64)
                         } else {
                             let data_id = data_id_for_alloc_id(
+                                fx.tcx,
                                 &mut fx.constants_cx,
                                 fx.module,
                                 alloc_id,
-                                alloc.inner().mutability,
                             );
                             let local_data_id =
                                 fx.module.declare_data_in_func(data_id, fx.bcx.func);
@@ -231,9 +233,7 @@ pub(crate) fn codegen_const_value<'tcx>(
 }
 
 fn pointer_for_allocation<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, alloc_id: AllocId) -> Value {
-    let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
-    let data_id =
-        data_id_for_alloc_id(&mut fx.constants_cx, fx.module, alloc_id, alloc.inner().mutability);
+    let data_id = data_id_for_alloc_id(fx.tcx, &mut fx.constants_cx, fx.module, alloc_id);
 
     let local_data_id = fx.module.declare_data_in_func(data_id, fx.bcx.func);
     if fx.clif_comments.enabled() {
@@ -243,15 +243,36 @@ fn pointer_for_allocation<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, alloc_id: All
 }
 
 pub(crate) fn data_id_for_alloc_id(
+    tcx: TyCtxt<'_>,
     cx: &mut ConstantCx,
     module: &mut dyn Module,
     alloc_id: AllocId,
-    mutability: rustc_hir::Mutability,
 ) -> DataId {
     cx.todo.push(TodoItem::Alloc(alloc_id));
-    *cx.anon_allocs
-        .entry(alloc_id)
-        .or_insert_with(|| module.declare_anonymous_data(mutability.is_mut(), false).unwrap())
+    declare_alloc(tcx, cx, module, alloc_id)
+}
+
+fn declare_alloc(
+    tcx: TyCtxt<'_>,
+    cx: &mut ConstantCx,
+    module: &mut dyn Module,
+    alloc_id: AllocId,
+) -> DataId {
+    *cx.anon_allocs.entry(alloc_id).or_insert_with(|| {
+        let alloc = tcx.global_alloc(alloc_id).unwrap_memory();
+        if alloc.inner().mutability.is_mut() {
+            return module.declare_anonymous_data(true, false).unwrap();
+        }
+        // Constants are named after their contents, so that all functions of the module share
+        // equal ones, like the many copies of source file names.
+        let hash: Hash128 = tcx.with_stable_hashing_context(|mut hcx| {
+            let mut hasher = StableHasher::new();
+            alloc.stable_hash(&mut hcx, &mut hasher);
+            hasher.finish()
+        });
+        let name = format!(".Lalloc_{:032x}", hash.as_u128());
+        module.declare_data(&name, Linkage::Local, false, false).unwrap()
+    })
 }
 
 pub(crate) fn data_id_for_vtable<'tcx>(
@@ -262,7 +283,7 @@ pub(crate) fn data_id_for_vtable<'tcx>(
     trait_ref: Option<ExistentialTraitRef<'tcx>>,
 ) -> DataId {
     let alloc_id = tcx.vtable_allocation((ty, trait_ref));
-    data_id_for_alloc_id(cx, module, alloc_id, Mutability::Not)
+    data_id_for_alloc_id(tcx, cx, module, alloc_id)
 }
 
 pub(crate) fn pointer_for_anonymous_str(fx: &mut FunctionCx<'_, '_, '_>, msg: &str) -> Value {
@@ -393,9 +414,7 @@ fn define_all_allocs(tcx: TyCtxt<'_>, module: &mut dyn Module, cx: &mut Constant
                     }
                 };
                 // FIXME: should we have a cache so we don't do this multiple times for the same `ConstAllocation`?
-                let data_id = *cx.anon_allocs.entry(alloc_id).or_insert_with(|| {
-                    module.declare_anonymous_data(alloc.inner().mutability.is_mut(), false).unwrap()
-                });
+                let data_id = declare_alloc(tcx, cx, module, alloc_id);
                 (data_id, alloc, None)
             }
             TodoItem::Static(def_id) => {
@@ -448,9 +467,7 @@ fn define_all_allocs(tcx: TyCtxt<'_>, module: &mut dyn Module, cx: &mut Constant
                     data.write_function_addr(offset.bytes() as u32, local_func_id);
                     continue;
                 }
-                GlobalAlloc::Memory(target_alloc) => {
-                    data_id_for_alloc_id(cx, module, alloc_id, target_alloc.inner().mutability)
-                }
+                GlobalAlloc::Memory(_) => data_id_for_alloc_id(tcx, cx, module, alloc_id),
                 GlobalAlloc::VTable(ty, dyn_ty) => data_id_for_vtable(
                     tcx,
                     cx,
@@ -489,7 +506,12 @@ fn define_all_allocs(tcx: TyCtxt<'_>, module: &mut dyn Module, cx: &mut Constant
             data.write_data_addr(offset.bytes() as u32, global_value, addend as i64);
         }
 
-        module.define_data(data_id, &data).unwrap();
+        match module.define_data(data_id, &data) {
+            // Another function of this module uses the same constant.
+            Err(ModuleError::DuplicateDefinition(_)) if matches!(todo_item, TodoItem::Alloc(_)) => {
+            }
+            result => result.unwrap(),
+        }
     }
 
     assert!(cx.todo.is_empty(), "{:?}", cx.todo);
