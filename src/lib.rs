@@ -384,6 +384,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         && sess.relocation_model() == rustc_target::spec::RelocModel::Static
     {
         flags_builder.set("is_pic", "false").unwrap();
+        flags_builder.set("use_colocated_libcalls", "true").unwrap();
     }
 
     let flags = settings::Flags::new(flags_builder);

@@ -173,6 +173,16 @@ pub(crate) fn compile_fn(
         crate::optimize::soft_f64::soft_f64(module, &mut context.func);
     }
 
+    if let target_lexicon::Architecture::Arm(_) = module.isa().triple().architecture
+        && !module.isa().flags().is_pic()
+    {
+        // Without dynamic linking a direct call reaches every function: the linker inserts a veneer
+        // if the function is too far away.
+        for func_ref in context.func.dfg.ext_funcs.values_mut() {
+            func_ref.colocated = true;
+        }
+    }
+
     #[cfg(false)]
     let _clif_guard = {
         let isa = module.isa();
