@@ -14,6 +14,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
     if intrinsic.starts_with("llvm.aarch64") {
         return llvm_aarch64::codegen_aarch64_llvm_intrinsic_call(fx, intrinsic, args, ret, target);
     }
+    if intrinsic.starts_with("llvm.arm.") {
+        return llvm_arm::codegen_arm_llvm_intrinsic_call(fx, intrinsic, args, target);
+    }
     if intrinsic.starts_with("llvm.x86") {
         return llvm_x86::codegen_x86_llvm_intrinsic_call(fx, intrinsic, args, ret, target, span);
     }

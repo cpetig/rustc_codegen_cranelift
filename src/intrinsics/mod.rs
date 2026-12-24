@@ -14,6 +14,7 @@ macro_rules! intrinsic_args {
 
 mod llvm;
 mod llvm_aarch64;
+mod llvm_arm;
 mod llvm_x86;
 mod simd;
 

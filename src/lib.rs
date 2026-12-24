@@ -187,6 +187,7 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 let profile = if mclass { "mclass" } else { "aclass" };
                 ["fpregs", "vfp2", "v7", "v6t2", "v6k", "v6", "v5te", "thumb2", "dsp", profile]
                     .into_iter()
+                    .chain(is_arm_thumb(&sess.target).then_some("thumb-mode"))
                     .map(Symbol::intern)
                     .collect()
             }
@@ -372,6 +373,13 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         flags_builder.set("enable_probestack", "false").unwrap();
     }
 
+    // Bare-metal linker scripts often have no place for a GOT.
+    if let Architecture::Arm(_) = target_tuple.architecture
+        && sess.relocation_model() == rustc_target::spec::RelocModel::Static
+    {
+        flags_builder.set("is_pic", "false").unwrap();
+    }
+
     let flags = settings::Flags::new(flags_builder);
 
     let mut isa_builder = match sess.opts.cg.target_cpu.as_deref() {
@@ -411,7 +419,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         // Some targets, such as `thumbv7neon-unknown-linux-gnueabihf`, select Thumb code by a
         // feature instead of the target tuple.
         let has_feature = |name| sess.target.features.split(',').any(|feat| feat == name);
-        if has_feature("+thumb-mode") {
+        if is_arm_thumb(&sess.target) {
             isa_builder.enable("thumb_mode").unwrap();
         }
         // The FPU of the Cortex-M4F and M33 only has single precision.
@@ -424,6 +432,13 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         Ok(target_isa) => target_isa,
         Err(err) => sess.dcx().fatal(format!("failed to build TargetIsa: {}", err)),
     }
+}
+
+/// Whether this is a 32-bit Arm target whose code is Thumb code.
+fn is_arm_thumb(target: &rustc_target::spec::Target) -> bool {
+    target.arch == Arch::Arm
+        && (target.llvm_target.starts_with("thumb")
+            || target.features.split(',').any(|feat| feat == "+thumb-mode"))
 }
 
 /// This is the entrypoint for a hot plugged rustc_codegen_cranelift

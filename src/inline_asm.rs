@@ -560,6 +560,18 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
 
         let mut generated_asm = String::new();
         match binary_format {
+            // `@` starts a comment in Arm assembly.
+            BinaryFormat::Elf if self.arch == InlineAsmArch::Arm => {
+                writeln!(generated_asm, ".globl {}", asm_name).unwrap();
+                writeln!(generated_asm, ".type {},%function", asm_name).unwrap();
+                writeln!(generated_asm, ".section .text.{},\"ax\",%progbits", asm_name).unwrap();
+                if crate::is_arm_thumb(&self.tcx.sess.target) {
+                    writeln!(generated_asm, ".p2align 1\n.thumb_func").unwrap();
+                } else {
+                    writeln!(generated_asm, ".p2align 2").unwrap();
+                }
+                writeln!(generated_asm, "{}:", asm_name).unwrap();
+            }
             BinaryFormat::Elf => {
                 writeln!(generated_asm, ".globl {}", asm_name).unwrap();
                 writeln!(generated_asm, ".type {},@function", asm_name).unwrap();
@@ -764,6 +776,12 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 // s1/x9 is reserved by LLVM for the "base pointer", so rustc doesn't allow using it
                 generated_asm.push_str("    mv s1, a0\n");
             }
+            InlineAsmArch::Arm => {
+                // r6 is callee saved. LLVM reserves it for the "base pointer", so rustc doesn't
+                // allow using it.
+                generated_asm.push_str("    push {r6, lr}\n");
+                generated_asm.push_str("    mov r6, r0\n");
+            }
             _ => unimplemented!("prologue for {:?}", arch),
         }
     }
@@ -786,6 +804,9 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 generated_asm.push_str("    addi sp, sp, 16\n");
                 generated_asm.push_str("    ret\n");
             }
+            InlineAsmArch::Arm => {
+                generated_asm.push_str("    pop {r6, pc}\n");
+            }
             _ => unimplemented!("epilogue for {:?}", arch),
         }
     }
@@ -800,6 +821,9 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
             }
             InlineAsmArch::RiscV64 => {
                 generated_asm.push_str("    ebreak\n");
+            }
+            InlineAsmArch::Arm => {
+                generated_asm.push_str("    udf #0\n");
             }
             _ => unimplemented!("epilogue_noreturn for {:?}", arch),
         }
@@ -851,6 +875,7 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 reg.emit(generated_asm, InlineAsmArch::RiscV64, None).unwrap();
                 writeln!(generated_asm, ", 0x{:x}(s1)", offset.bytes()).unwrap();
             }
+            InlineAsmArch::Arm => Self::move_arm_register(generated_asm, true, reg, offset),
             _ => unimplemented!("save_register for {:?}", arch),
         }
     }
@@ -900,7 +925,30 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
                 reg.emit(generated_asm, InlineAsmArch::RiscV64, None).unwrap();
                 writeln!(generated_asm, ", 0x{:x}(s1)", offset.bytes()).unwrap();
             }
+            InlineAsmArch::Arm => Self::move_arm_register(generated_asm, false, reg, offset),
             _ => unimplemented!("restore_register for {:?}", arch),
+        }
+    }
+
+    /// Store `reg` to or load it from the operand block, which r6 points to.
+    fn move_arm_register(
+        generated_asm: &mut String,
+        store: bool,
+        reg: InlineAsmReg,
+        offset: Size,
+    ) {
+        let InlineAsmReg::Arm(reg) = reg else { unreachable!() };
+        let offset = offset.bytes();
+        let name = reg.name();
+        let op = if store { "str" } else { "ldr" };
+        if name.starts_with(['s', 'd']) && name != "sl" {
+            writeln!(generated_asm, "    v{op} {name}, [r6, #{offset}]").unwrap();
+        } else if let Some(index) = name.strip_prefix('q') {
+            let low = index.parse::<u32>().unwrap() * 2;
+            writeln!(generated_asm, "    v{op} d{low}, [r6, #{offset}]").unwrap();
+            writeln!(generated_asm, "    v{op} d{}, [r6, #{}]", low + 1, offset + 8).unwrap();
+        } else {
+            writeln!(generated_asm, "    {op} {name}, [r6, #{offset}]").unwrap();
         }
     }
 }
