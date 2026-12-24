@@ -444,7 +444,17 @@ fn define_all_allocs(tcx: TyCtxt<'_>, module: &mut dyn Module, cx: &mut Constant
         }
 
         let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len()).to_vec();
-        data.define(bytes.into_boxed_slice());
+        if section_name.is_none()
+            && alloc.mutability.is_mut()
+            && alloc.provenance().ptrs().is_empty()
+            && bytes.iter().all(|&byte| byte == 0)
+        {
+            // Goes in `.bss`, which takes no space in the object file or, for
+            // firmware, in flash.
+            data.define_zeroinit(bytes.len());
+        } else {
+            data.define(bytes.into_boxed_slice());
+        }
 
         for &(offset, prov) in alloc.provenance().ptrs().iter() {
             let alloc_id = prov.alloc_id();
