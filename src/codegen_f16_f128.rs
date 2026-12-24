@@ -1,6 +1,6 @@
 use rustc_target::spec::Arch;
 
-use crate::compiler_builtins::CMP_RESULT_TY;
+use crate::compiler_builtins::cmp_result_ty;
 use crate::prelude::*;
 
 pub(crate) fn f16_to_f32(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
@@ -112,13 +112,14 @@ pub(crate) fn fcmp(fx: &mut FunctionCx<'_, '_, '_>, cc: FloatCC, lhs: Value, rhs
                 FloatCC::GreaterThanOrEqual => ("__getf2", IntCC::SignedGreaterThanOrEqual),
                 _ => unreachable!("not currently used in rustc_codegen_cranelift: {cc:?}"),
             };
+            let result_ty = cmp_result_ty(fx.tcx);
             let res = fx.lib_call(
                 name,
                 vec![AbiParam::new(types::F128), AbiParam::new(types::F128)],
-                vec![AbiParam::new(CMP_RESULT_TY)],
+                vec![AbiParam::new(result_ty)],
                 &[lhs, rhs],
             )[0];
-            let zero = fx.bcx.ins().iconst(CMP_RESULT_TY, 0);
+            let zero = fx.bcx.ins().iconst(result_ty, 0);
             fx.bcx.ins().icmp(int_cc, res, zero)
         }
         _ => unreachable!("{ty:?}"),
