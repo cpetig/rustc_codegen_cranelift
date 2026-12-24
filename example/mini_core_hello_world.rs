@@ -207,7 +207,7 @@ fn main() {
         let a: &dyn SomeTrait = &"abc\0";
         a.object_safe();
 
-        assert_eq!(intrinsics::size_of_val(a) as u8, 16);
+        assert_eq!(intrinsics::size_of_val(a) as u8, size_of::<&str>() as u8);
         assert_eq!(intrinsics::size_of_val(&0u32) as u8, 4);
 
         assert_eq!(align_of::<u16>() as u8, 2);

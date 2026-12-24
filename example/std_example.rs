@@ -168,7 +168,8 @@ fn main() {
         enum Never {}
     }
 
-    #[cfg(not(target_arch = "s390x"))] // s390x doesn't have vector instructions enabled by default
+    // s390x and armv7 don't have vector instructions enabled by default
+    #[cfg(not(any(target_arch = "s390x", all(target_arch = "arm", not(target_feature = "neon")))))]
     foo(I64X2([0, 0]));
 
     transmute_wide_pointer();
@@ -211,10 +212,11 @@ fn rust_call_abi() {
     rust_call_abi_callee((1, 2));
 }
 
-#[cfg_attr(target_arch = "s390x", allow(dead_code))]
+#[cfg_attr(any(target_arch = "s390x", target_arch = "arm"), allow(dead_code))]
 #[repr(simd)]
 struct I64X2([i64; 2]);
 
+#[cfg(not(all(target_arch = "arm", not(target_feature = "neon"))))]
 #[cfg_attr(target_arch = "s390x", allow(dead_code))]
 #[allow(improper_ctypes_definitions)]
 extern "C" fn foo(_a: I64X2) {}

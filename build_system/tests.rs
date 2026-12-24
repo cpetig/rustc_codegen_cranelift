@@ -1,14 +1,15 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::build_sysroot::{SysrootConfig, SysrootKind};
 use crate::path::{Dirs, RelPath};
 use crate::prepare::{GitRepo, apply_patches};
 use crate::rustc_info::get_default_sysroot;
 use crate::shared_utils::rustflags_from_env;
-use crate::utils::{CargoProject, Compiler, LogGroup, ensure_empty_dir, spawn_and_wait};
+use crate::utils::{CargoProject, Compiler, LogGroup, ensure_empty_dir};
 use crate::{CodegenBackend, build_sysroot, config};
 
 static BUILD_EXAMPLE_OUT_DIR: RelPath = RelPath::build("example");
@@ -167,15 +168,15 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
         // The standard library may have been compiled with -Zrandomize-layout.
         target_compiler.rustflags.extend(["--cfg".to_owned(), "randomized_layouts".to_owned()]);
 
-        if runner.is_native {
+        if runner.run_tests {
             let mut test_cmd = SYSROOT_TESTS.test(&target_compiler, &runner.dirs);
             test_cmd.args(["-p", "coretests", "-p", "alloctests", "--tests", "--", "-q"]);
-            spawn_and_wait(test_cmd);
+            run_test_cmd(test_cmd);
         } else {
             eprintln!("Cross-Compiling: Not running tests");
             let mut build_cmd = SYSROOT_TESTS.build(&target_compiler, &runner.dirs);
             build_cmd.args(["-p", "coretests", "-p", "alloctests", "--tests"]);
-            spawn_and_wait(build_cmd);
+            run_test_cmd(build_cmd);
         }
     }),
 ];
@@ -233,15 +234,15 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
 
         RAND.clean(&runner.dirs);
 
-        if runner.is_native {
+        if runner.run_tests {
             let mut test_cmd = RAND.test(&runner.target_compiler, &runner.dirs);
             test_cmd.arg("--workspace").arg("--").arg("-q");
-            spawn_and_wait(test_cmd);
+            run_test_cmd(test_cmd);
         } else {
             eprintln!("Cross-Compiling: Not running tests");
             let mut build_cmd = RAND.build(&runner.target_compiler, &runner.dirs);
             build_cmd.arg("--workspace").arg("--tests");
-            spawn_and_wait(build_cmd);
+            run_test_cmd(build_cmd);
         }
     }),
     TestCase::custom("test.regex", &|runner| {
@@ -249,7 +250,7 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
 
         REGEX.clean(&runner.dirs);
 
-        if runner.is_native {
+        if runner.run_tests {
             let mut run_cmd = REGEX.test(&runner.target_compiler, &runner.dirs);
             // regex-capi and regex-debug don't have any tests. Nor do they contain any code
             // that is useful to test with cg_clif. Skip building them to reduce test time.
@@ -263,18 +264,18 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
                 "--",
                 "-q",
             ]);
-            spawn_and_wait(run_cmd);
+            run_test_cmd(run_cmd);
 
             let mut run_cmd = REGEX.test(&runner.target_compiler, &runner.dirs);
             // don't run integration tests for regex-autonata. they take like 2min each without
             // much extra coverage of simd usage.
             run_cmd.args(["-p", "regex-automata", "--release", "--lib", "--", "-q"]);
-            spawn_and_wait(run_cmd);
+            run_test_cmd(run_cmd);
         } else {
             eprintln!("Cross-Compiling: Not running tests");
             let mut build_cmd = REGEX.build(&runner.target_compiler, &runner.dirs);
             build_cmd.arg("--tests");
-            spawn_and_wait(build_cmd);
+            run_test_cmd(build_cmd);
         }
     }),
     TestCase::custom("test.graviola", &|runner| {
@@ -288,7 +289,7 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
         GRAVIOLA_REPO.patch(&runner.dirs);
         GRAVIOLA.clean(&runner.dirs);
 
-        if runner.is_native {
+        if runner.run_tests {
             let mut test_cmd = GRAVIOLA.test(&runner.target_compiler, &runner.dirs);
 
             // FIXME: Disable AVX-512 until intrinsics are supported.
@@ -297,12 +298,12 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
             test_cmd.env("GRAVIOLA_CPU_DISABLE_avx512vl", "1");
 
             test_cmd.args(["-p", "graviola", "--lib", "--", "-q"]);
-            spawn_and_wait(test_cmd);
+            run_test_cmd(test_cmd);
         } else {
             eprintln!("Cross-Compiling: Not running tests");
             let mut build_cmd = GRAVIOLA.build(&runner.target_compiler, &runner.dirs);
             build_cmd.args(["-p", "graviola", "--lib"]);
-            spawn_and_wait(build_cmd);
+            run_test_cmd(build_cmd);
         }
     }),
     TestCase::custom("test.portable-simd", &|runner| {
@@ -315,14 +316,14 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
 
         PORTABLE_SIMD.clean(&runner.dirs);
 
-        if runner.is_native {
+        if runner.run_tests {
             let mut test_cmd = PORTABLE_SIMD.test(&runner.target_compiler, &runner.dirs);
             if !runner.target_compiler.target.contains("windows-gnu") {
                 test_cmd.arg("--features=proptest/f16");
             }
             // FIXME missing arm64 intrinsics for swizzle_dyn
             test_cmd.arg("-q").arg("--").arg("--skip").arg("swizzle_dyn");
-            spawn_and_wait(test_cmd);
+            run_test_cmd(test_cmd);
         } else {
             eprintln!("Cross-Compiling: Not running tests");
             let mut build_cmd = PORTABLE_SIMD.build(&runner.target_compiler, &runner.dirs);
@@ -330,7 +331,7 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
                 build_cmd.arg("--features=proptest/f16");
             }
             build_cmd.arg("--all-targets");
-            spawn_and_wait(build_cmd);
+            run_test_cmd(build_cmd);
         }
     }),
     TestCase::custom("test.stdarch-core", &|runner| {
@@ -362,14 +363,14 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
             .collect::<Vec<_>>()
             .join(",");
 
-        if runner.is_native {
+        if runner.run_tests {
             let mut test_cmd = STDARCH.test(&runner.target_compiler, &runner.dirs);
 
             test_cmd.env("TARGET", target);
             test_cmd.env("STDARCH_TEST_SKIP_FUNCTION", &skip_functions);
 
             test_cmd.args(["-p", "core_arch", "--tests", "--", "-q"]);
-            spawn_and_wait(test_cmd);
+            run_test_cmd(test_cmd);
         } else {
             eprintln!("Cross-Compiling: Not running tests");
             let mut build_cmd = STDARCH.build(&runner.target_compiler, &runner.dirs);
@@ -377,7 +378,7 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
             build_cmd.env("TARGET", target);
 
             build_cmd.args(["-p", "core_arch", "--tests"]);
-            spawn_and_wait(build_cmd);
+            run_test_cmd(build_cmd);
         }
     }),
     TestCase::custom("test.stdarch-intrinsics", &|runner| {
@@ -402,7 +403,7 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
 
         STDARCH_RUST_PROGRAMS.clean(&runner.dirs);
 
-        if !runner.is_native {
+        if !runner.run_tests {
             eprintln!("Cross-Compiling: Not running tests");
             return;
         }
@@ -437,11 +438,14 @@ const EXTENDED_SYSROOT_SUITE: &[TestCase] = &[
             }
         }
 
-        spawn_and_wait(generate_cmd);
+        run_test_cmd(generate_cmd);
 
         let mut test_cmd = STDARCH_RUST_PROGRAMS.test(&runner.target_compiler, &runner.dirs);
-        test_cmd.args(["--workspace", "--tests", "--no-fail-fast", "--", "-q"]);
-        spawn_and_wait(test_cmd);
+        if std::env::var_os("CG_CLIF_KEEP_GOING").is_none() {
+            test_cmd.arg("--no-fail-fast"); // otherwise already passed
+        }
+        test_cmd.args(["--workspace", "--tests", "--", "-q"]);
+        run_test_cmd(test_cmd);
     }),
 ];
 
@@ -527,10 +531,33 @@ pub(crate) fn run_tests(
             eprintln!("[SKIP] extended_sysroot tests");
         }
     }
+
+    if TEST_FAILED.load(Ordering::Relaxed) {
+        eprintln!("Some tests failed");
+        process::exit(1);
+    }
+}
+
+static TEST_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Run a command that is part of a test. A failure ends the test suite, unless `CG_CLIF_KEEP_GOING`
+/// is set, in which case the remaining tests still run and the test suite fails at the end.
+#[track_caller]
+fn run_test_cmd(mut cmd: Command) {
+    let keep_going = std::env::var_os("CG_CLIF_KEEP_GOING").is_some();
+    let status = cmd.spawn().unwrap().wait().unwrap();
+    if !status.success() {
+        eprintln!("[FAILED] {cmd:?} exited with status {status:?}");
+        if !keep_going {
+            process::exit(1);
+        }
+        TEST_FAILED.store(true, Ordering::Relaxed);
+    }
 }
 
 struct TestRunner<'a> {
-    is_native: bool,
+    /// Whether to run the tests of the test projects rather than only building them.
+    run_tests: bool,
     jit_supported: bool,
     panic_unwind_support: bool,
     skip_tests: &'a [&'a str],
@@ -555,8 +582,13 @@ impl<'a> TestRunner<'a> {
         let jit_supported =
             use_unstable_features && is_native && !target_compiler.target.contains("windows");
 
+        // Running the test projects in an emulator is slow, so this is opt-in.
+        let run_tests = is_native
+            || (!target_compiler.runner.is_empty()
+                && std::env::var_os("CG_CLIF_RUN_CROSS_TESTS").is_some());
+
         Self {
-            is_native,
+            run_tests,
             jit_supported,
             panic_unwind_support,
             skip_tests,
@@ -611,7 +643,7 @@ impl<'a> TestRunner<'a> {
                     if !args.is_empty() {
                         jit_cmd.env("CG_CLIF_JIT_ARGS", args);
                     }
-                    spawn_and_wait(jit_cmd);
+                    run_test_cmd(jit_cmd);
                 }
             }
         }
@@ -649,7 +681,7 @@ impl<'a> TestRunner<'a> {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        spawn_and_wait(self.rustc_command(args));
+        run_test_cmd(self.rustc_command(args));
     }
 
     fn run_out_command(&self, name: &str, args: &[&str]) {
@@ -659,6 +691,6 @@ impl<'a> TestRunner<'a> {
 
         cmd.args(args);
 
-        spawn_and_wait(cmd);
+        run_test_cmd(cmd);
     }
 }

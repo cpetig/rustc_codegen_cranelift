@@ -31,6 +31,16 @@ impl Compiler {
                     "/usr/aarch64-linux-gnu".to_owned(),
                 ];
             }
+            "armv7-unknown-linux-gnueabihf" | "thumbv7neon-unknown-linux-gnueabihf" => {
+                // We are cross-compiling for 32-bit Arm. Use the correct linker and run tests in qemu.
+                self.rustflags.push("-Clinker=arm-linux-gnueabihf-gcc".to_owned());
+                self.rustdocflags.push("-Clinker=arm-linux-gnueabihf-gcc".to_owned());
+                self.runner = vec![
+                    "qemu-arm".to_owned(),
+                    "-L".to_owned(),
+                    "/usr/arm-linux-gnueabihf".to_owned(),
+                ];
+            }
             "s390x-unknown-linux-gnu" => {
                 // We are cross-compiling for s390x. Use the correct linker and run tests in qemu.
                 self.rustflags.push("-Clinker=s390x-linux-gnu-gcc".to_owned());
@@ -149,7 +159,11 @@ impl CargoProject {
 
     #[must_use]
     pub(crate) fn test(&self, compiler: &Compiler, dirs: &Dirs) -> Command {
-        self.build_cmd("test", compiler, dirs)
+        let mut cmd = self.build_cmd("test", compiler, dirs);
+        if env::var_os("CG_CLIF_KEEP_GOING").is_some() {
+            cmd.arg("--no-fail-fast");
+        }
+        cmd
     }
 
     #[must_use]
