@@ -12,7 +12,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_module::ModuleError;
-use rustc_abi::{CanonAbi, ExternAbi, X86Call};
+use rustc_abi::{ArmCall, CanonAbi, ExternAbi, X86Call};
 use rustc_codegen_ssa::base::is_call_from_compiler_builtins_to_upstream_monomorphization;
 use rustc_codegen_ssa::diagnostics::CompilerBuiltinsCannotCall;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
@@ -36,6 +36,53 @@ struct ArgValue<'tcx> {
     is_underaligned_pointee: bool,
 }
 
+/// Whether a function uses the base variant of the Arm procedure call standard, which passes
+/// floats and vectors in integer registers also on targets with floating point registers. This is
+/// the case for `extern "aapcs"` and for all variadic functions.
+fn is_arm_base_aapcs<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> bool {
+    tcx.sess.target.arch == Arch::Arm
+        && (fn_abi.conv == CanonAbi::Arm(ArmCall::Aapcs) || fn_abi.c_variadic)
+}
+
+/// The type used to pass a value according to the base variant of the Arm procedure call standard.
+fn arm_base_aapcs_type(ty: Type) -> Type {
+    // An f128 already is in integer registers, but aligned differently than an i128.
+    if ty.is_int() || ty == types::F128 {
+        ty
+    } else {
+        Type::int(u16::try_from(ty.bits()).unwrap()).unwrap()
+    }
+}
+
+/// Convert arguments or return values of the current function or of a callee with the given
+/// `fn_abi` from the types used inside of a function to those used in the signature.
+fn values_to_abi<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    values: &mut [Value],
+) {
+    if is_arm_base_aapcs(fx.tcx, fn_abi) {
+        for value in values {
+            let abi_ty = arm_base_aapcs_type(fx.bcx.func.dfg.value_type(*value));
+            *value = bitcast_if_needed(fx, abi_ty, *value);
+        }
+    }
+}
+
+/// The inverse of [`values_to_abi`] for a single value of type `ty`.
+fn value_from_abi<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    ty: Type,
+    value: Value,
+) -> Value {
+    if is_arm_base_aapcs(fx.tcx, fn_abi) { bitcast_if_needed(fx, ty, value) } else { value }
+}
+
+fn bitcast_if_needed(fx: &mut FunctionCx<'_, '_, '_>, ty: Type, value: Value) -> Value {
+    if fx.bcx.func.dfg.value_type(value) == ty { value } else { codegen_bitcast(fx, ty, value) }
+}
+
 fn clif_sig_from_fn_abi<'tcx>(
     tcx: TyCtxt<'tcx>,
     default_call_conv: CallConv,
@@ -45,9 +92,15 @@ fn clif_sig_from_fn_abi<'tcx>(
 
     let inputs = fn_abi.args.iter().flat_map(|arg_abi| arg_abi.get_abi_param(tcx).into_iter());
 
-    let (return_ptr, returns) = fn_abi.ret.get_abi_return(tcx);
+    let (return_ptr, mut returns) = fn_abi.ret.get_abi_return(tcx);
     // Sometimes the first param is a pointer to the place where the return value needs to be stored.
-    let params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
+    let mut params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
+
+    if is_arm_base_aapcs(tcx, fn_abi) {
+        for param in params.iter_mut().chain(&mut returns) {
+            param.value_type = arm_base_aapcs_type(param.value_type);
+        }
+    }
 
     Signature { params, returns, call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) }
 }
@@ -75,6 +128,9 @@ pub(crate) fn conv_to_call_conv(
             // Should already get a back compat warning
             _ => default_call_conv,
         },
+
+        // See `is_arm_base_aapcs` for the difference with the default calling convention.
+        CanonAbi::Arm(ArmCall::Aapcs) => default_call_conv,
 
         CanonAbi::Interrupt(_) | CanonAbi::Arm(_) | CanonAbi::Swift => {
             sess.dcx().fatal(format!("call conv {c:?} is not yet implemented"))
@@ -619,6 +675,7 @@ pub(crate) fn codegen_terminator_call<'tcx>(
                     }),
             )
             .collect::<Vec<Value>>();
+        values_to_abi(fx, fn_abi, &mut call_args);
 
         // FIXME: Find a cleaner way to support varargs.
         if fn_abi.c_variadic {
@@ -630,7 +687,19 @@ pub(crate) fn codegen_terminator_call<'tcx>(
             with_no_trimmed_paths!(fx.add_post_comment(nop_inst, format!("abi: {:?}", fn_abi)));
         }
 
-        codegen_call_with_unwind_action(fx, source_info.span, func_ref, unwind, &call_args, None)
+        let mut results = codegen_call_with_unwind_action(
+            fx,
+            source_info.span,
+            func_ref,
+            unwind,
+            &call_args,
+            None,
+        );
+        let (_, returns) = fn_abi.ret.get_abi_return(fx.tcx);
+        for (result, ret) in results.iter_mut().zip(returns) {
+            *result = value_from_abi(fx, fn_abi, ret.value_type, *result);
+        }
+        results
     });
 
     if let Some(dest) = target {
@@ -715,6 +784,12 @@ pub(crate) fn codegen_terminator_call<'tcx>(
                 // The only purposes used are `Normal` and `StructReturn`.
                 ArgumentPurpose::Normal | ArgumentPurpose::StructReturn
             )));
+        }
+
+        if is_arm_base_aapcs(fx.tcx, fn_abi) {
+            for param in &mut abi_params {
+                param.value_type = arm_base_aapcs_type(param.value_type);
+            }
         }
 
         // Check all parameters are integers.

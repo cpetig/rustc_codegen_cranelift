@@ -322,6 +322,8 @@ pub(super) fn cvalue_for_param<'tcx>(
         .into_iter()
         .map(|abi_param| {
             let block_param = block_params_iter.next().unwrap();
+            let block_param =
+                super::value_from_abi(fx, fx.fn_abi, abi_param.value_type, block_param);
             assert_eq!(fx.bcx.func.dfg.value_type(block_param), abi_param.value_type);
             block_param
         })

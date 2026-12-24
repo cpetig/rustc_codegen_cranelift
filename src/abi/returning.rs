@@ -99,6 +99,11 @@ pub(super) fn codegen_with_call_return_arg<'tcx>(
     }
 }
 
+fn return_values(fx: &mut FunctionCx<'_, '_, '_>, ret_vals: &mut [Value]) {
+    super::values_to_abi(fx, fx.fn_abi, ret_vals);
+    fx.bcx.ins().return_(ret_vals);
+}
+
 /// Codegen a return instruction with the right return value(s) if any.
 pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
     match fx.fn_abi.ret.mode {
@@ -111,18 +116,18 @@ pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
         PassMode::Direct(_) => {
             let place = fx.get_local_place(RETURN_PLACE);
             let ret_val = place.to_cvalue(fx).load_scalar(fx);
-            fx.bcx.ins().return_(&[ret_val]);
+            return_values(fx, &mut [ret_val]);
         }
         PassMode::Pair(_, _) => {
             let place = fx.get_local_place(RETURN_PLACE);
             let (ret_val_a, ret_val_b) = place.to_cvalue(fx).load_scalar_pair(fx);
-            fx.bcx.ins().return_(&[ret_val_a, ret_val_b]);
+            return_values(fx, &mut [ret_val_a, ret_val_b]);
         }
         PassMode::Cast { ref cast, .. } => {
             let place = fx.get_local_place(RETURN_PLACE);
             let ret_val = place.to_cvalue(fx);
-            let ret_vals = super::pass_mode::to_casted_value(fx, ret_val, cast);
-            fx.bcx.ins().return_(&ret_vals);
+            let mut ret_vals = super::pass_mode::to_casted_value(fx, ret_val, cast);
+            return_values(fx, &mut ret_vals);
         }
     }
 }

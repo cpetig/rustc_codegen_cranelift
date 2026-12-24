@@ -188,6 +188,8 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 ["fpregs", "vfp2", "v7", "v6t2", "v6k", "v6", "v5te", "thumb2", "dsp", profile]
                     .into_iter()
                     .chain(is_arm_thumb(&sess.target).then_some("thumb-mode"))
+                    // Needed to pass vectors by value.
+                    .chain(sess.target.llvm_target.starts_with("thumbv7neon").then_some("neon"))
                     .map(Symbol::intern)
                     .collect()
             }
@@ -203,8 +205,11 @@ impl CodegenBackend for CraneliftCodegenBackend {
             && sess.target.cfg_abi != CfgAbi::Llvm);
 
         // FIXME(f128): f128 math operations need f128 math symbols, which currently aren't always
-        // filled in by compiler-builtins. The only libc that provides these currently is glibc.
-        let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;
+        // filled in by compiler-builtins. The only libc that provides these currently is glibc,
+        // except on 32-bit Arm.
+        let has_reliable_f128_math = has_reliable_f16_f128
+            && sess.target.env == Env::Gnu
+            && sess.target.arch != Arch::Arm;
 
         let config = TargetConfig {
             rust_target_features: UnordSet::from_iter(target_features),
