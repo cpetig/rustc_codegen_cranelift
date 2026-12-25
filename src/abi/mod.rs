@@ -818,6 +818,13 @@ pub(crate) fn codegen_drop<'tcx>(
     unwind: UnwindAction,
 ) {
     let ty = drop_place.layout().ty;
+    // The drop glue needs an address
+    let drop_place = if drop_place.is_ssa() {
+        let (ptr, _) = drop_place.to_cvalue(fx).force_stack(fx);
+        CPlace::for_ptr(ptr, drop_place.layout())
+    } else {
+        drop_place
+    };
     let drop_instance = Instance::resolve_drop_glue(fx.tcx, ty);
     let ret_block = fx.get_block(target);
 

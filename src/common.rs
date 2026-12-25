@@ -48,64 +48,6 @@ pub(crate) fn scalar_to_clif_type(tcx: TyCtxt<'_>, scalar: Scalar) -> Type {
     }
 }
 
-fn clif_type_from_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<types::Type> {
-    Some(match ty.kind() {
-        ty::Bool => types::I8,
-        ty::Uint(size) => match size {
-            UintTy::U8 => types::I8,
-            UintTy::U16 => types::I16,
-            UintTy::U32 => types::I32,
-            UintTy::U64 => types::I64,
-            UintTy::U128 => types::I128,
-            UintTy::Usize => pointer_ty(tcx),
-        },
-        ty::Int(size) => match size {
-            IntTy::I8 => types::I8,
-            IntTy::I16 => types::I16,
-            IntTy::I32 => types::I32,
-            IntTy::I64 => types::I64,
-            IntTy::I128 => types::I128,
-            IntTy::Isize => pointer_ty(tcx),
-        },
-        ty::Char => types::I32,
-        ty::Float(size) => match size {
-            FloatTy::F16 => types::F16,
-            FloatTy::F32 => types::F32,
-            FloatTy::F64 => types::F64,
-            FloatTy::F128 => types::F128,
-        },
-        ty::FnPtr(..) => pointer_ty(tcx),
-        ty::RawPtr(pointee_ty, _) | ty::Ref(_, pointee_ty, _) => {
-            if tcx.type_has_metadata(pointee_ty, ty::TypingEnv::fully_monomorphized()) {
-                return None;
-            } else {
-                pointer_ty(tcx)
-            }
-        }
-        ty::Param(_) => bug!("ty param {:?}", ty),
-        _ => return None,
-    })
-}
-
-fn clif_pair_type_from_ty<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    ty: Ty<'tcx>,
-) -> Option<(types::Type, types::Type)> {
-    Some(match ty.kind() {
-        ty::Tuple(types) if types.len() == 2 => {
-            (clif_type_from_ty(tcx, types[0])?, clif_type_from_ty(tcx, types[1])?)
-        }
-        ty::RawPtr(pointee_ty, _) | ty::Ref(_, pointee_ty, _) => {
-            if tcx.type_has_metadata(pointee_ty, ty::TypingEnv::fully_monomorphized()) {
-                (pointer_ty(tcx), pointer_ty(tcx))
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    })
-}
-
 pub(crate) fn codegen_icmp_imm(
     fx: &mut FunctionCx<'_, '_, '_>,
     intcc: IntCC,
@@ -362,12 +304,22 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         )
     }
 
+    /// The type of the SSA variable that holds a value of type `ty`, if it is a single scalar.
     pub(crate) fn clif_type(&self, ty: Ty<'tcx>) -> Option<Type> {
-        clif_type_from_ty(self.tcx, ty)
+        match self.layout_of(ty).backend_repr {
+            BackendRepr::Scalar(scalar) => Some(scalar_to_clif_type(self.tcx, scalar)),
+            _ => None,
+        }
     }
 
+    /// The types of the two SSA variables that hold a value of type `ty`, if it is a scalar pair.
     pub(crate) fn clif_pair_type(&self, ty: Ty<'tcx>) -> Option<(Type, Type)> {
-        clif_pair_type_from_ty(self.tcx, ty)
+        match self.layout_of(ty).backend_repr {
+            BackendRepr::ScalarPair { a, b, b_offset: _ } => {
+                Some((scalar_to_clif_type(self.tcx, a), scalar_to_clif_type(self.tcx, b)))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn get_block(&self, bb: BasicBlock) -> Block {
