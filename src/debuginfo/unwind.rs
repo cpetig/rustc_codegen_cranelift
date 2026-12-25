@@ -2,13 +2,16 @@
 
 use cranelift_codegen::MachExceptionHandler;
 use cranelift_codegen::ir::Endianness;
+use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_module::DataId;
 use cranelift_object::ObjectProduct;
 use gimli::write::{Address, CieId, EhFrame, FrameTable, Section};
 use gimli::{Encoding, Format, RunTimeEndian};
+use object::write::SectionId;
 
-use super::emit::{DebugRelocName, address_for_data, address_for_func};
+use super::arm_ehabi::EhabiTables;
+use super::emit::{DebugRelocName, WriterRelocate, address_for_data, address_for_func};
 use super::gcc_except_table::{
     Action, ActionKind, ActionTable, CallSite, CallSiteTable, GccExceptTable, TypeInfoTable,
 };
@@ -22,6 +25,8 @@ pub(crate) struct UnwindContext {
     endian: RunTimeEndian,
     frame_table: FrameTable,
     cie_id: Option<CieId>,
+    /// Used instead of `frame_table` for 32-bit Arm, if unwind tables are needed.
+    ehabi_tables: Option<EhabiTables>,
 }
 
 impl UnwindContext {
@@ -110,7 +115,11 @@ impl UnwindContext {
             None
         };
 
-        UnwindContext { endian, frame_table, cie_id }
+        UnwindContext { endian, frame_table, cie_id, ehabi_tables: None }
+    }
+
+    pub(crate) fn use_arm_ehabi(&mut self, eh_personality: &str) {
+        self.ehabi_tables = Some(EhabiTables::new(eh_personality));
     }
 
     pub(crate) fn add_function(
@@ -125,6 +134,18 @@ impl UnwindContext {
         {
             // The object crate doesn't currently support DW_GNU_EH_PE_absptr, which macOS
             // requires for unwinding tables. See gimli-rs/object#415.
+            return;
+        }
+
+        if let Some(ehabi_tables) = &mut self.ehabi_tables {
+            let mut call_sites = context.compiled_code().unwrap().buffer.call_sites();
+            let has_handlers = call_sites.any(|call_site| !call_site.exception_handlers.is_empty());
+            let except_table = (cfg!(feature = "unwinding") && has_handlers).then(|| {
+                let table = create_gcc_except_table(module.isa(), self.endian, context);
+                assert!(table.relocs.is_empty());
+                table.writer.into_vec()
+            });
+            ehabi_tables.add_function(module, func_id, context, except_table);
             return;
         }
 
@@ -143,56 +164,8 @@ impl UnwindContext {
                     // FIXME use unique symbol name derived from function name
                     let lsda = module.declare_anonymous_data(false, false).unwrap();
 
-                    let encoding = Encoding {
-                        format: Format::Dwarf32,
-                        version: 1,
-                        address_size: module.isa().frontend_config().pointer_bytes(),
-                    };
-
-                    let mut gcc_except_table_data = GccExceptTable {
-                        call_sites: CallSiteTable(vec![]),
-                        actions: ActionTable::new(),
-                        type_info: TypeInfoTable::new(gimli::DW_EH_PE_udata4),
-                    };
-
-                    let catch_type = gcc_except_table_data.type_info.add(Address::Constant(0));
-                    let catch_action = gcc_except_table_data
-                        .actions
-                        .add(Action { kind: ActionKind::Catch(catch_type), next_action: None });
-
-                    for call_site in context.compiled_code().unwrap().buffer.call_sites() {
-                        if call_site.exception_handlers.is_empty() {
-                            gcc_except_table_data.call_sites.0.push(CallSite {
-                                start: u64::from(call_site.ret_addr - 1),
-                                length: 1,
-                                landing_pad: 0,
-                                action_entry: None,
-                            });
-                        }
-                        for &handler in call_site.exception_handlers {
-                            match handler {
-                                MachExceptionHandler::Tag(tag, landingpad) => {
-                                    let landing_pad = u64::from(landingpad.as_offset());
-                                    let action_entry = match tag.as_u32() {
-                                        EXCEPTION_HANDLER_CLEANUP => None,
-                                        EXCEPTION_HANDLER_CATCH => Some(catch_action),
-                                        _ => unreachable!(),
-                                    };
-                                    gcc_except_table_data.call_sites.0.push(CallSite {
-                                        start: u64::from(call_site.ret_addr - 1),
-                                        length: 1,
-                                        landing_pad,
-                                        action_entry,
-                                    });
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-
-                    let mut gcc_except_table = super::emit::WriterRelocate::new(self.endian);
-
-                    gcc_except_table_data.write(&mut gcc_except_table, encoding).unwrap();
+                    let gcc_except_table =
+                        create_gcc_except_table(module.isa(), self.endian, context);
 
                     let mut data = DataDescription::new();
                     data.define(gcc_except_table.writer.into_vec().into_boxed_slice());
@@ -231,7 +204,13 @@ impl UnwindContext {
         }
     }
 
-    pub(crate) fn emit(self, product: &mut ObjectProduct) {
+    /// Writes the unwind tables. Returns the sections with tables that belong to a certain section
+    /// with functions.
+    pub(crate) fn emit(self, product: &mut ObjectProduct) -> FxHashMap<SectionId, Vec<SectionId>> {
+        if let Some(ehabi_tables) = self.ehabi_tables {
+            return ehabi_tables.emit(product, self.endian == RunTimeEndian::Big);
+        }
+
         let mut eh_frame = EhFrame::from(super::emit::WriterRelocate::new(self.endian));
         self.frame_table.write_eh_frame(&mut eh_frame).unwrap();
 
@@ -246,6 +225,8 @@ impl UnwindContext {
                 product.add_debug_reloc(&section_map, &section_id, reloc, use_section_symbol);
             }
         }
+
+        FxHashMap::default()
     }
 
     #[cfg(all(feature = "jit", windows))]
@@ -300,6 +281,66 @@ impl UnwindContext {
             unsafe { __register_frame(eh_frame.as_ptr()) };
         }
     }
+}
+
+/// Creates the table that tells the personality function what to do for each call.
+fn create_gcc_except_table(
+    isa: &dyn TargetIsa,
+    endian: RunTimeEndian,
+    context: &Context,
+) -> WriterRelocate {
+    let encoding = Encoding {
+        format: Format::Dwarf32,
+        version: 1,
+        address_size: isa.frontend_config().pointer_bytes(),
+    };
+
+    let mut gcc_except_table_data = GccExceptTable {
+        call_sites: CallSiteTable(vec![]),
+        actions: ActionTable::new(),
+        type_info: TypeInfoTable::new(gimli::DW_EH_PE_udata4),
+    };
+
+    let catch_type = gcc_except_table_data.type_info.add(Address::Constant(0));
+    let catch_action = gcc_except_table_data
+        .actions
+        .add(Action { kind: ActionKind::Catch(catch_type), next_action: None });
+
+    for call_site in context.compiled_code().unwrap().buffer.call_sites() {
+        if call_site.exception_handlers.is_empty() {
+            gcc_except_table_data.call_sites.0.push(CallSite {
+                start: u64::from(call_site.ret_addr - 1),
+                length: 1,
+                landing_pad: 0,
+                action_entry: None,
+            });
+        }
+        for &handler in call_site.exception_handlers {
+            match handler {
+                MachExceptionHandler::Tag(tag, landingpad) => {
+                    let landing_pad = u64::from(landingpad.as_offset());
+                    let action_entry = match tag.as_u32() {
+                        EXCEPTION_HANDLER_CLEANUP => None,
+                        EXCEPTION_HANDLER_CATCH => Some(catch_action),
+                        _ => unreachable!(),
+                    };
+                    gcc_except_table_data.call_sites.0.push(CallSite {
+                        start: u64::from(call_site.ret_addr - 1),
+                        length: 1,
+                        landing_pad,
+                        action_entry,
+                    });
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut gcc_except_table = WriterRelocate::new(endian);
+
+    gcc_except_table_data.write(&mut gcc_except_table, encoding).unwrap();
+
+    gcc_except_table
 }
 
 unsafe extern "C" {

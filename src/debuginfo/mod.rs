@@ -1,5 +1,6 @@
 //! Handling of everything related to debuginfo.
 
+mod arm_ehabi;
 mod emit;
 mod gcc_except_table;
 mod line_info;
@@ -25,6 +26,7 @@ use rustc_session::config::DebugInfo;
 use rustc_span::{RemapPathScopeComponents, SourceFileHash, StableSourceFileId};
 use rustc_target::callconv::FnAbi;
 
+pub(crate) use self::arm_ehabi::link_index_sections;
 pub(crate) use self::emit::{DebugReloc, DebugRelocName};
 pub(crate) use self::types::TypeDebugContext;
 pub(crate) use self::unwind::{EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP, UnwindContext};

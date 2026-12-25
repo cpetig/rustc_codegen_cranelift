@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +28,7 @@ use rustc_session::Session;
 use rustc_session::config::OutputFilenames;
 use rustc_session::output::OutputType;
 use rustc_span::Symbol;
+use rustc_target::spec::{Arch, BinaryFormat};
 
 use crate::base::CodegenedFunction;
 use crate::debuginfo::TypeDebugContext;
@@ -70,12 +71,13 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
     builder.per_function_section(function_sections);
     builder.per_data_object_section(function_sections);
 
-    let module = UnwindModule::new(
-        ObjectModule::new(builder),
-        &rustc_symbol_mangling::eh_personality_symbol(tcx),
-        true,
-        false,
-    );
+    let eh_personality = rustc_symbol_mangling::eh_personality_symbol(tcx);
+    let mut module = UnwindModule::new(ObjectModule::new(builder), &eh_personality, true, false);
+    let is_arm_elf =
+        tcx.sess.target.arch == Arch::Arm && tcx.sess.target.binary_format == BinaryFormat::Elf;
+    if is_arm_elf && tcx.sess.must_emit_unwind_tables() {
+        module.use_arm_ehabi(&eh_personality);
+    }
 
     let producer = crate::debuginfo::producer(tcx.sess);
     let global_asm_config = GlobalAsmConfig::new(tcx.sess);
@@ -98,7 +100,12 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
 /// Let the linker keep only one of the equal constants and functions of different object files.
 ///
 /// LLVM gets rid of most of them by inlining and ThinLTO.
-fn share_between_objects(product: &mut ObjectProduct, local_copies: &[FuncId], crate_id: u64) {
+fn share_between_objects(
+    product: &mut ObjectProduct,
+    unwind_sections: &FxHashMap<object_write::SectionId, Vec<object_write::SectionId>>,
+    local_copies: &[FuncId],
+    crate_id: u64,
+) {
     // Mach-O has no COMDAT groups, and those of COFF work differently.
     if product.object.format() != object::BinaryFormat::Elf {
         return;
@@ -136,10 +143,12 @@ fn share_between_objects(product: &mut ObjectProduct, local_copies: &[FuncId], c
         // Visible to the other object files, but not outside of the linked file.
         symbol.scope = object::SymbolScope::Linkage;
         symbol.weak = true;
+        let mut sections = vec![section];
+        sections.extend(unwind_sections.get(&section).into_iter().flatten());
         product.object.add_comdat(object_write::Comdat {
             kind: object::ComdatKind::Any,
             symbol: symbol_id,
-            sections: vec![section],
+            sections,
         });
     }
 }
@@ -156,13 +165,13 @@ fn emit_module(
     global_asm_object: Option<PathBuf>,
     producer_str: &str,
 ) -> Result<CompiledModule, String> {
-    let mut product = module.finish();
+    let (mut product, unwind_sections) = module.finish();
 
     if let Some(mut debug) = debug {
         debug.emit(&mut product);
     }
 
-    share_between_objects(&mut product, local_copies, crate_id);
+    share_between_objects(&mut product, &unwind_sections, local_copies, crate_id);
 
     if product.object.format() == cranelift_object::object::BinaryFormat::Elf {
         let comment_section = product.object.add_section(
@@ -183,7 +192,15 @@ fn emit_module(
     };
 
     let mut file = BufWriter::new(file);
-    if let Err(err) = product.object.write_stream(&mut file) {
+    let written = if unwind_sections.is_empty() {
+        product.object.write_stream(&mut file)
+    } else {
+        product.object.write().map_err(|err| err.into()).and_then(|mut bytes| {
+            crate::debuginfo::link_index_sections(&mut bytes);
+            Ok(file.write_all(&bytes)?)
+        })
+    };
+    if let Err(err) = written {
         return Err(format!("error writing object file: {}", err));
     }
     let file = match file.into_inner() {

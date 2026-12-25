@@ -7,6 +7,8 @@ use cranelift_module::{
     ModuleReloc, ModuleResult,
 };
 use cranelift_object::{ObjectModule, ObjectProduct};
+use object::write::SectionId;
+use rustc_data_structures::fx::FxHashMap;
 #[cfg(feature = "jit")]
 use wasmtime_internal_jit_debug::gdb_jit_int::GdbJitImageRegistration;
 
@@ -46,10 +48,16 @@ impl<T: Module> UnwindModule<T> {
 }
 
 impl UnwindModule<ObjectModule> {
-    pub(crate) fn finish(self) -> ObjectProduct {
+    /// Write the unwind tables of 32-bit Arm.
+    pub(crate) fn use_arm_ehabi(&mut self, eh_personality: &str) {
+        self.unwind_context.use_arm_ehabi(eh_personality);
+    }
+
+    /// Also returns the sections with unwind tables that belong to a certain section with functions.
+    pub(crate) fn finish(self) -> (ObjectProduct, FxHashMap<SectionId, Vec<SectionId>>) {
         let mut product = self.module.finish();
-        self.unwind_context.emit(&mut product);
-        product
+        let unwind_sections = self.unwind_context.emit(&mut product);
+        (product, unwind_sections)
     }
 }
 
