@@ -177,19 +177,22 @@ fn gdbjit_register_syms(
     symbols: &[(std::borrow::Cow<'_, str>, u64, u64, object::elf::SymbolType)],
 ) -> GdbJitImageRegistration {
     use object::elf::{
-        self, ELFOSABI_GNU, EM_X86_64, ET_EXEC, FileFlags, SymbolOther, SymbolSection,
+        self, ELFOSABI_GNU, EM_ARM, EM_X86_64, ET_EXEC, FileFlags, SymbolOther, SymbolSection,
     };
     use object::write::elf::{FileHeader, SectionHeader, SinglePhaseWriter, Sym};
 
     let mut obj_data = vec![];
-    let mut writer =
-        SinglePhaseWriter::new_single_phase(object::Endianness::Little, true, &mut obj_data);
+    let mut writer = SinglePhaseWriter::new_single_phase(
+        object::Endianness::Little,
+        cfg!(target_pointer_width = "64"),
+        &mut obj_data,
+    );
     writer
         .write_file_header(&FileHeader {
             os_abi: ELFOSABI_GNU,
             abi_version: 1,
             e_type: ET_EXEC,
-            e_machine: EM_X86_64,
+            e_machine: if cfg!(target_arch = "arm") { EM_ARM } else { EM_X86_64 },
             e_entry: 0,
             e_flags: FileFlags::default(),
         })
@@ -227,12 +230,15 @@ fn gdbjit_register_syms(
 
     // section header table
     writer.write_null_section_header();
-    for (i, (_name, addr, size, _type)) in symbols.iter().enumerate() {
+    for (i, (_name, addr, size, type_)) in symbols.iter().enumerate() {
+        // The address of a Thumb function has bit 0 set, but its code doesn't start there.
+        let is_arm_func = cfg!(target_arch = "arm") && *type_ == elf::STT_FUNC;
+        let addr = if is_arm_func { *addr & !1 } else { *addr };
         let index = writer.write_section_header(&SectionHeader {
             sh_name: writer.section_name_offset(Some(text_name_id)),
             sh_type: elf::SHT_NOBITS,
             sh_flags: elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-            sh_addr: *addr,
+            sh_addr: addr,
             sh_offset: 0,
             sh_size: *size,
             sh_link: 0,

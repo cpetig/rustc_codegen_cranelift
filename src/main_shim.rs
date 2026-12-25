@@ -128,10 +128,12 @@ pub(crate) fn maybe_create_entry_wrapper(
                 // for returns and arguments.
                 let report_call_inst = bcx.ins().call(report_func_ref, &call_results);
                 let res = bcx.func.dfg.inst_results(report_call_inst)[0];
-                match m.target_config().pointer_type() {
-                    types::I32 => res,
-                    types::I64 => bcx.ins().sextend(types::I64, res),
-                    _ => unimplemented!("16bit systems are not yet supported"),
+                // `ExitCode` is only 8 bits wide, but the return type of mini_core's `report` is `i32`.
+                let pointer_type = m.target_config().pointer_type();
+                if bcx.func.dfg.value_type(res) == pointer_type {
+                    res
+                } else {
+                    bcx.ins().sextend(pointer_type, res)
                 }
             } else {
                 // Regular main fn invoked via start lang item.

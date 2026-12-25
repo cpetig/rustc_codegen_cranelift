@@ -479,7 +479,7 @@ pub(crate) fn run_tests(
             use_unstable_features,
             sysroot_config.panic_unwind_support,
             skip_tests,
-            bootstrap_host_compiler.target == target_tuple,
+            &bootstrap_host_compiler.target,
             stdlib_source.clone(),
         );
 
@@ -512,7 +512,7 @@ pub(crate) fn run_tests(
             use_unstable_features,
             sysroot_config.panic_unwind_support,
             skip_tests,
-            bootstrap_host_compiler.target == target_tuple,
+            &bootstrap_host_compiler.target,
             stdlib_source,
         );
 
@@ -573,14 +573,20 @@ impl<'a> TestRunner<'a> {
         use_unstable_features: bool,
         panic_unwind_support: bool,
         skip_tests: &'a [&'a str],
-        is_native: bool,
+        host_tuple: &str,
         stdlib_source: PathBuf,
     ) -> Self {
         target_compiler.rustflags.extend(rustflags_from_env("RUSTFLAGS"));
         target_compiler.rustdocflags.extend(rustflags_from_env("RUSTDOCFLAGS"));
 
-        let jit_supported =
-            use_unstable_features && is_native && !target_compiler.target.contains("windows");
+        let is_native = host_tuple == target_compiler.target;
+
+        // There is no rustc for thumbv7neon, but the one for armv7 can run its code.
+        let is_thumb_on_arm = host_tuple == "armv7-unknown-linux-gnueabihf"
+            && target_compiler.target == "thumbv7neon-unknown-linux-gnueabihf";
+        let jit_supported = use_unstable_features
+            && (is_native || is_thumb_on_arm)
+            && !target_compiler.target.contains("windows");
 
         // Running the test projects in an emulator is slow, so this is opt-in.
         let run_tests = is_native

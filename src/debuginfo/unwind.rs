@@ -229,10 +229,11 @@ impl UnwindContext {
         FxHashMap::default()
     }
 
-    #[cfg(all(feature = "jit", windows))]
+    // The unwinder of 32-bit Arm has no function to register unwind tables at runtime.
+    #[cfg(all(feature = "jit", any(windows, target_arch = "arm")))]
     pub(crate) unsafe fn register_jit(self, _jit_module: &cranelift_jit::JITModule) {}
 
-    #[cfg(all(feature = "jit", not(windows)))]
+    #[cfg(all(feature = "jit", not(any(windows, target_arch = "arm"))))]
     pub(crate) unsafe fn register_jit(self, jit_module: &cranelift_jit::JITModule) {
         use std::mem::ManuallyDrop;
 

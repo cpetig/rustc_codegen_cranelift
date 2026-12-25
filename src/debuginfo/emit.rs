@@ -79,7 +79,7 @@ impl WriterRelocate {
     }
 
     /// Perform the collected relocations to be usable for JIT usage.
-    #[cfg(all(feature = "jit", not(windows)))]
+    #[cfg(all(feature = "jit", not(any(windows, target_arch = "arm"))))]
     pub(super) fn relocate_for_jit(mut self, jit_module: &cranelift_jit::JITModule) -> Vec<u8> {
         for reloc in self.relocs.drain(..) {
             match reloc.name {
