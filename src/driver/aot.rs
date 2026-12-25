@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cranelift_object::{ObjectBuilder, ObjectModule};
+use cranelift_module::FuncId;
+use cranelift_object::object::{self, write as object_write};
+use cranelift_object::{ObjectBuilder, ObjectModule, ObjectProduct};
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_attr_ir::Linkage as RLinkage;
 use rustc_codegen_ssa::back::lto::ThinModule;
@@ -21,7 +23,7 @@ use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::{DiagCtxt, DiagCtxtHandle};
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mono::{MonoItem, MonoItemData, Visibility};
+use rustc_middle::mono::{InstantiationMode, MonoItem, MonoItemData, Visibility};
 use rustc_session::Session;
 use rustc_session::config::OutputFilenames;
 use rustc_session::output::OutputType;
@@ -39,6 +41,10 @@ pub(crate) struct AotModule {
     module: UnwindModule<ObjectModule>,
     debug_context: Option<DebugContext>,
     codegened_functions: Vec<CodegenedFunction>,
+    /// Functions of which every codegen unit that uses them has its own copy.
+    local_copies: Vec<FuncId>,
+    /// Identifies the crate in the names of the functions in `local_copies`.
+    crate_id: u64,
     global_asm: String,
 }
 
@@ -83,7 +89,58 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
         module,
         debug_context,
         codegened_functions,
+        local_copies: vec![],
+        crate_id: tcx.stable_crate_id(LOCAL_CRATE).as_u64(),
         global_asm,
+    }
+}
+
+/// Let the linker keep only one of the equal constants and functions of different object files.
+///
+/// LLVM gets rid of most of them by inlining and ThinLTO.
+fn share_between_objects(product: &mut ObjectProduct, local_copies: &[FuncId], crate_id: u64) {
+    // Mach-O has no COMDAT groups, and those of COFF work differently.
+    if product.object.format() != object::BinaryFormat::Elf {
+        return;
+    }
+
+    let mut shared = vec![];
+    for &(symbol, _) in product.data_objects.values().flatten() {
+        // The name contains a hash of everything the constant consists of.
+        if product.object.symbol(symbol).name.starts_with(crate::constant::ALLOC_PREFIX.as_bytes())
+        {
+            shared.push((symbol, String::new()));
+        }
+    }
+    // Copies of other crates may have been compiled with different options, for example without
+    // overflow checks. Demanglers remove this suffix, with which LLVM makes the names of local
+    // functions unique.
+    let suffix = format!(".llvm.{crate_id:X}");
+    shared.extend(local_copies.iter().map(|&id| (product.function_symbol(id), suffix.clone())));
+
+    // A group consists of whole sections, so each symbol needs its own.
+    let mut symbols_in_section = FxHashMap::<_, usize>::default();
+    for &(symbol, _) in product.functions.values().chain(product.data_objects.values()).flatten() {
+        if let Some(section) = product.object.symbol(symbol).section.id() {
+            *symbols_in_section.entry(section).or_default() += 1;
+        }
+    }
+
+    for (symbol_id, suffix) in shared {
+        let symbol = product.object.symbol_mut(symbol_id);
+        let Some(section) = symbol.section.id() else { continue };
+        if symbols_in_section[&section] != 1 {
+            continue;
+        }
+        symbol.name.extend(suffix.as_bytes());
+        // Visible to the other object files, but not outside of the linked file.
+        symbol.scope = object::SymbolScope::Linkage;
+        symbol.weak = true;
+        product.object.add_comdat(object_write::Comdat {
+            kind: object::ComdatKind::Any,
+            symbol: symbol_id,
+            sections: vec![section],
+        });
     }
 }
 
@@ -91,6 +148,8 @@ fn emit_module(
     output_filenames: &OutputFilenames,
     prof: &SelfProfilerRef,
     module: UnwindModule<ObjectModule>,
+    local_copies: &[FuncId],
+    crate_id: u64,
     debug: Option<DebugContext>,
     kind: ModuleKind,
     name: String,
@@ -102,6 +161,8 @@ fn emit_module(
     if let Some(mut debug) = debug {
         debug.emit(&mut product);
     }
+
+    share_between_objects(&mut product, local_copies, crate_id);
 
     if product.object.format() == cranelift_object::object::BinaryFormat::Elf {
         let comment_section = product.object.add_section(
@@ -188,6 +249,11 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> AotModule {
                     &mut module.module,
                     instance,
                 );
+                if item_data.linkage == RLinkage::Internal
+                    && mono_item.instantiation_mode(tcx) == InstantiationMode::LocalCopy
+                {
+                    module.local_copies.push(codegened_function.func_id);
+                }
                 module.codegened_functions.push(codegened_function);
             }
             MonoItem::Static(def_id) => {
@@ -260,6 +326,8 @@ fn compile_cgu(
             output_filenames,
             prof,
             aot_module.module,
+            &aot_module.local_copies,
+            aot_module.crate_id,
             aot_module.debug_context,
             kind,
             cgu_name.clone(),

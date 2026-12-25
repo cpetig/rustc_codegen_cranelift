@@ -252,6 +252,9 @@ pub(crate) fn data_id_for_alloc_id(
     declare_alloc(tcx, cx, module, alloc_id)
 }
 
+/// Start of the names of constants. The rest is a hash of the contents.
+pub(crate) const ALLOC_PREFIX: &str = ".Lalloc_";
+
 fn declare_alloc(
     tcx: TyCtxt<'_>,
     cx: &mut ConstantCx,
@@ -270,7 +273,7 @@ fn declare_alloc(
             alloc.stable_hash(&mut hcx, &mut hasher);
             hasher.finish()
         });
-        let name = format!(".Lalloc_{:032x}", hash.as_u128());
+        let name = format!("{ALLOC_PREFIX}{:032x}", hash.as_u128());
         module.declare_data(&name, Linkage::Local, false, false).unwrap()
     })
 }
