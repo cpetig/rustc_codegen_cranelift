@@ -111,7 +111,7 @@ pub(crate) fn codegen_const_value<'tcx>(
         ConstValue::ZeroSized => unreachable!(), // we already handled ZST above
         ConstValue::Scalar(x) => match x {
             Scalar::Int(int) => {
-                if fx.clif_type(layout.ty).is_some() {
+                if let BackendRepr::Scalar(_) = layout.backend_repr {
                     CValue::const_val(fx, layout, int)
                 } else {
                     let raw_val = int.size().truncate(int.to_bits(int.size()));

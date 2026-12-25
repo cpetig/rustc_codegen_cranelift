@@ -55,6 +55,60 @@ fn codegen_field<'tcx>(
     }
 }
 
+/// The part of a [`BackendRepr::Scalar`] or [`BackendRepr::ScalarPair`] value that a field covers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ScalarPart {
+    Nothing,
+    All,
+    First,
+    Second,
+}
+
+/// Returns which of the scalars of a value with the given layout make up a field. This is `None`
+/// when the field isn't made up of whole scalars, for example in an uninhabited enum variant.
+pub(crate) fn scalar_field<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>,
+    layout: TyAndLayout<'tcx>,
+    field: FieldIdx,
+) -> Option<(ScalarPart, TyAndLayout<'tcx>)> {
+    let field_layout = layout.field(fx, field.index());
+    if field_layout.is_zst() {
+        return Some((ScalarPart::Nothing, field_layout));
+    }
+
+    let offset = layout.fields.offset(field.index());
+    let same = |a, b| scalar_to_clif_type(fx.tcx, a) == scalar_to_clif_type(fx.tcx, b);
+    let part = match (layout.backend_repr, field_layout.backend_repr) {
+        (BackendRepr::Scalar(a), BackendRepr::Scalar(field_a))
+            if offset == Size::ZERO && same(a, field_a) =>
+        {
+            ScalarPart::All
+        }
+        (
+            BackendRepr::ScalarPair { a, b, b_offset },
+            BackendRepr::ScalarPair { a: field_a, b: field_b, b_offset: field_b_offset },
+        ) if offset == Size::ZERO
+            && b_offset == field_b_offset
+            && same(a, field_a)
+            && same(b, field_b) =>
+        {
+            ScalarPart::All
+        }
+        (BackendRepr::ScalarPair { a, .. }, BackendRepr::Scalar(field_a))
+            if offset == Size::ZERO && same(a, field_a) =>
+        {
+            ScalarPart::First
+        }
+        (BackendRepr::ScalarPair { b, b_offset, .. }, BackendRepr::Scalar(field_b))
+            if offset == b_offset && same(b, field_b) =>
+        {
+            ScalarPart::Second
+        }
+        _ => return None,
+    };
+    Some((part, field_layout))
+}
+
 /// A read-only value
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct CValue<'tcx>(CValueInner, TyAndLayout<'tcx>);
@@ -178,19 +232,17 @@ impl<'tcx> CValue<'tcx> {
     ) -> CValue<'tcx> {
         let layout = self.1;
         match self.0 {
-            CValueInner::ByVal(_) => unreachable!(),
-            CValueInner::ByValPair(val1, val2) => match layout.backend_repr {
-                BackendRepr::ScalarPair { .. } => {
-                    let val = match field.as_u32() {
-                        0 => val1,
-                        1 => val2,
-                        _ => bug!("field should be 0 or 1"),
-                    };
-                    let field_layout = layout.field(&*fx, usize::from(field));
-                    CValue::by_val(val, field_layout)
+            CValueInner::ByVal(_) | CValueInner::ByValPair(_, _) => {
+                match (scalar_field(fx, layout, field), self.0) {
+                    (Some((ScalarPart::Nothing, field_layout)), _) => CValue::zst(field_layout),
+                    (Some((ScalarPart::All, field_layout)), value) => CValue(value, field_layout),
+                    (Some((ScalarPart::First, field_layout)), CValueInner::ByValPair(val, _))
+                    | (Some((ScalarPart::Second, field_layout)), CValueInner::ByValPair(_, val)) => {
+                        CValue::by_val(val, field_layout)
+                    }
+                    (part, _) => bug!("value_field({:?}, {:?}): {:?}", self, field, part),
                 }
-                _ => unreachable!("value_field for ByValPair with abi {:?}", layout.backend_repr),
-            },
+            }
             CValueInner::ByRef(ptr, None) => {
                 let (field_ptr, field_layout) = codegen_field(fx, ptr, None, layout, field);
                 CValue::by_ref(field_ptr, field_layout)
@@ -286,45 +338,21 @@ impl<'tcx> CValue<'tcx> {
 
         let clif_ty = fx.clif_type(layout.ty).unwrap();
 
-        let val = match layout.ty.kind() {
-            ty::Uint(UintTy::U128) | ty::Int(IntTy::I128) => {
-                let const_val = const_val.to_bits(layout.size);
-                let lsb = fx.bcx.ins().iconst(types::I64, const_val as u64 as i64);
-                let msb = fx.bcx.ins().iconst(types::I64, (const_val >> 64) as u64 as i64);
+        let bits = const_val.to_bits(layout.size);
+        let val = match clif_ty {
+            types::I128 => {
+                let lsb = fx.bcx.ins().iconst(types::I64, bits as u64 as i64);
+                let msb = fx.bcx.ins().iconst(types::I64, (bits >> 64) as u64 as i64);
                 fx.bcx.ins().iconcat(lsb, msb)
             }
-            ty::Bool
-            | ty::Char
-            | ty::Uint(_)
-            | ty::Int(_)
-            | ty::Ref(..)
-            | ty::RawPtr(..)
-            | ty::FnPtr(..) => {
-                let raw_val = const_val.size().truncate(const_val.to_bits(layout.size));
-                fx.bcx.ins().iconst(clif_ty, raw_val as i64)
-            }
-            ty::Float(FloatTy::F16) => {
-                fx.bcx.ins().f16const(Ieee16::with_bits(u16::from(const_val)))
-            }
-            ty::Float(FloatTy::F32) => {
-                fx.bcx.ins().f32const(Ieee32::with_bits(u32::from(const_val)))
-            }
-            ty::Float(FloatTy::F64) => {
-                fx.bcx.ins().f64const(Ieee64::with_bits(u64::from(const_val)))
-            }
-            ty::Float(FloatTy::F128) => {
-                let value = fx
-                    .bcx
-                    .func
-                    .dfg
-                    .constants
-                    .insert(Ieee128::with_bits(u128::from(const_val)).into());
+            types::F16 => fx.bcx.ins().f16const(Ieee16::with_bits(bits as u16)),
+            types::F32 => fx.bcx.ins().f32const(Ieee32::with_bits(bits as u32)),
+            types::F64 => fx.bcx.ins().f64const(Ieee64::with_bits(bits as u64)),
+            types::F128 => {
+                let value = fx.bcx.func.dfg.constants.insert(Ieee128::with_bits(bits).into());
                 fx.bcx.ins().f128const(value)
             }
-            _ => panic!(
-                "CValue::const_val for non bool/char/float/integer/pointer type {:?} is not allowed",
-                layout.ty
-            ),
+            _ => fx.bcx.ins().iconst(clif_ty, bits as i64),
         };
 
         CValue::by_val(val, layout)
@@ -363,6 +391,11 @@ enum CPlaceInner {
 impl<'tcx> CPlace<'tcx> {
     pub(crate) fn layout(&self) -> TyAndLayout<'tcx> {
         self.layout
+    }
+
+    /// Returns whether the place consists of SSA variables and thus has no address.
+    pub(crate) fn is_ssa(&self) -> bool {
+        matches!(self.inner, CPlaceInner::Var(..) | CPlaceInner::VarPair(..))
     }
 
     pub(crate) fn new_stack_slot(
@@ -675,14 +708,22 @@ impl<'tcx> CPlace<'tcx> {
     ) -> CPlace<'tcx> {
         let layout = self.layout();
 
-        if let CPlaceInner::VarPair(local, var1, var2) = self.inner {
-            let layout = layout.field(&*fx, field.index());
-
-            match field.as_u32() {
-                0 => return CPlace { inner: CPlaceInner::Var(local, var1), layout },
-                1 => return CPlace { inner: CPlaceInner::Var(local, var2), layout },
-                _ => unreachable!("field should be 0 or 1"),
-            }
+        if let CPlaceInner::Var(..) | CPlaceInner::VarPair(..) = self.inner {
+            let Some((part, layout)) = scalar_field(fx, layout, field) else {
+                bug!("place_field({:?}, {:?}): not a separate variable", self, field);
+            };
+            let inner = match (part, self.inner) {
+                (ScalarPart::Nothing, _) => {
+                    CPlaceInner::Addr(Pointer::dangling(layout.align), None)
+                }
+                (ScalarPart::All, inner) => inner,
+                (ScalarPart::First, CPlaceInner::VarPair(local, var, _))
+                | (ScalarPart::Second, CPlaceInner::VarPair(local, _, var)) => {
+                    CPlaceInner::Var(local, var)
+                }
+                _ => bug!("place_field({:?}, {:?}): {:?}", self, field, part),
+            };
+            return CPlace { inner, layout };
         }
 
         let (base, extra) = match self.inner {
