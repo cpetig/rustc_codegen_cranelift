@@ -1,5 +1,6 @@
 //! Handling of everything related to the calling convention. Also fills `fx.local_map`.
 
+mod arm_vfp;
 mod comments;
 mod pass_mode;
 mod returning;
@@ -25,6 +26,7 @@ use rustc_target::callconv::{FnAbi, PassMode};
 use rustc_target::spec::Arch;
 use smallvec::{SmallVec, smallvec};
 
+use self::arm_vfp::{ArmParam, arm_param_order};
 use self::pass_mode::*;
 pub(crate) use self::returning::codegen_return;
 use crate::base::codegen_unwind_terminate;
@@ -100,6 +102,16 @@ fn clif_sig_from_fn_abi<'tcx>(
         for param in params.iter_mut().chain(&mut returns) {
             param.value_type = arm_base_aapcs_type(param.value_type);
         }
+    }
+
+    if let Some(order) = arm_param_order(tcx, fn_abi) {
+        params = order
+            .into_iter()
+            .map(|param| match param {
+                ArmParam::Original(i) => params[i],
+                ArmParam::Filler => AbiParam::new(types::F32),
+            })
+            .collect();
     }
 
     Signature { params, returns, call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) }
@@ -322,7 +334,17 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
 
     self::comments::add_args_header_comment(fx);
 
-    let mut block_params_iter = fx.bcx.func.dfg.block_params(start_block).to_vec().into_iter();
+    let mut block_params = fx.bcx.func.dfg.block_params(start_block).to_vec();
+    if let Some(order) = arm_param_order(fx.tcx, fx.fn_abi) {
+        let mut params: Vec<_> = order.into_iter().zip(block_params).collect();
+        params.retain(|(param, _)| *param != ArmParam::Filler);
+        params.sort_by_key(|(param, _)| match param {
+            ArmParam::Original(i) => *i,
+            ArmParam::Filler => unreachable!(),
+        });
+        block_params = params.into_iter().map(|(_, value)| value).collect();
+    }
+    let mut block_params_iter = block_params.into_iter();
     let ret_place =
         self::returning::codegen_return_param(fx, &ssa_analyzed, &mut block_params_iter);
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
@@ -676,6 +698,15 @@ pub(crate) fn codegen_terminator_call<'tcx>(
             )
             .collect::<Vec<Value>>();
         values_to_abi(fx, fn_abi, &mut call_args);
+        if let Some(order) = arm_param_order(fx.tcx, fn_abi) {
+            call_args = order
+                .into_iter()
+                .map(|param| match param {
+                    ArmParam::Original(i) => call_args[i],
+                    ArmParam::Filler => fx.bcx.ins().f32const(0.0),
+                })
+                .collect();
+        }
 
         // FIXME: Find a cleaner way to support varargs.
         if fn_abi.c_variadic {
