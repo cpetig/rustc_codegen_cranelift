@@ -366,8 +366,10 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         flags_builder.enable("enable_multi_ret_implicit_sret").unwrap();
     }
 
-    if let Architecture::Aarch64(_) | Architecture::Riscv64(_) | Architecture::X86_64 =
-        target_tuple.architecture
+    if let Architecture::Aarch64(_)
+    | Architecture::Arm(_)
+    | Architecture::Riscv64(_)
+    | Architecture::X86_64 = target_tuple.architecture
     {
         // Windows depends on stack probes to grow the committed part of the stack.
         // On other platforms it helps prevents stack smashing.
@@ -375,7 +377,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         flags_builder.set("probestack_strategy", "inline").unwrap();
     } else {
         // __cranelift_probestack is not provided and inline stack probes are only supported on
-        // AArch64, Riscv64 and x86_64.
+        // AArch64, Arm, Riscv64 and x86_64.
         flags_builder.set("enable_probestack", "false").unwrap();
     }
 
