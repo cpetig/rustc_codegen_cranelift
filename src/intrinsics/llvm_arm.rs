@@ -4,7 +4,9 @@ use rustc_abi::FieldIdx;
 use rustc_ast::ast::{InlineAsmOptions, InlineAsmTemplatePiece};
 use rustc_target::asm::*;
 
-use crate::inline_asm::{CInlineAsmOperand, asm_operand_value, codegen_inline_asm_inner};
+use crate::inline_asm::{
+    ARM_FEATURE_DIRECTIVES, CInlineAsmOperand, asm_operand_value, codegen_inline_asm_inner,
+};
 use crate::intrinsics::*;
 use crate::prelude::*;
 
@@ -37,6 +39,7 @@ pub(super) fn codegen_arm_llvm_intrinsic_call<'tcx>(
         );
     } else if intrinsic.starts_with("llvm.arm.neon.")
         && codegen_neon_intrinsic(fx, intrinsic, args, ret)
+        || codegen_scalar_intrinsic(fx, intrinsic, args, ret)
     {
         // Already done.
     } else {
@@ -51,6 +54,60 @@ pub(super) fn codegen_arm_llvm_intrinsic_call<'tcx>(
     let dest = target.expect("all llvm intrinsics used by stdlib should return");
     let ret_block = fx.get_block(dest);
     fx.bcx.ins().jump(ret_block, &[]);
+}
+
+/// Intrinsics for a single instruction with general purpose registers as operands.
+///
+/// Returns false if the intrinsic isn't supported.
+fn codegen_scalar_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    intrinsic: &str,
+    args: &[Spanned<mir::Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let instruction = intrinsic.strip_prefix("llvm.arm.").unwrap();
+    let operands = match instruction {
+        // `sel` uses the flags of an earlier intrinsic like `sadd8`. Nothing in between changes
+        // them unless the program itself does calculations with vectors there.
+        "qadd" | "qadd16" | "qadd8" | "qasx" | "qsax" | "qsub" | "qsub16" | "qsub8" | "sadd16"
+        | "sadd8" | "sasx" | "sel" | "shadd16" | "shadd8" | "shsub16" | "shsub8" | "smuad"
+        | "smuadx" | "smulbb" | "smulbt" | "smultb" | "smultt" | "smulwb" | "smulwt" | "smusd"
+        | "smusdx" | "ssub8" | "usad8" | "usub8" => "r0, r1".to_owned(),
+        "smlabb" | "smlabt" | "smlad" | "smlatb" | "smlatt" | "smlawb" | "smlawt" | "smlsd" => {
+            "r0, r1, r2".to_owned()
+        }
+        "crc32b" | "crc32h" | "crc32w" | "crc32cb" | "crc32ch" | "crc32cw" => {
+            fx.inline_asm.push_str(ARM_FEATURE_DIRECTIVES);
+            "r0, r1".to_owned()
+        }
+        "ssat" | "usat" => {
+            let Some(bits) = crate::constant::mir_operand_get_const_val(fx, &args[1].node) else {
+                return false;
+            };
+            format!("#{}, r0", bits.to_u32())
+        }
+        _ => return false,
+    };
+
+    let reg = |reg| InlineAsmRegOrRegClass::Reg(InlineAsmReg::Arm(reg));
+    let mut asm_operands = vec![CInlineAsmOperand::Out {
+        reg: reg(ArmInlineAsmReg::r0),
+        late: true,
+        place: Some(ret),
+    }];
+    for (arg, arg_reg) in
+        args.iter().zip([ArmInlineAsmReg::r0, ArmInlineAsmReg::r1, ArmInlineAsmReg::r2])
+    {
+        let value = codegen_operand(fx, &arg.node).load_scalar(fx);
+        asm_operands.push(CInlineAsmOperand::In { reg: reg(arg_reg), value });
+    }
+    codegen_inline_asm_inner(
+        fx,
+        &[InlineAsmTemplatePiece::String(format!("{instruction} r0, {operands}").into())],
+        &asm_operands,
+        InlineAsmOptions::NOSTACK,
+    );
+    true
 }
 
 /// Registers of the vector operands of a Neon instruction, as numbers of D registers. Q registers
@@ -114,17 +171,6 @@ fn neon_vector_places<'tcx>(
             .collect()
     }
 }
-
-/// Makes the assembler accept all Neon instructions, even if the target itself doesn't have them, as
-/// they can be used after detecting them at runtime.
-///
-/// Unlike `.arch`, `.object_arch` is the architecture which the object file asks for.
-const NEON_DIRECTIVES: &str = "
-.arch armv8.6-a
-.object_arch armv7
-.fpu crypto-neon-fp-armv8
-.arch_extension fp16
-";
 
 /// Returns the instructions for an intrinsic without memory access and whether they overwrite the
 /// first operand with the result.
@@ -449,7 +495,7 @@ fn codegen_neon_intrinsic<'tcx>(
     }
 
     // The function which contains the instructions also uses the registers for its operands.
-    fx.inline_asm.push_str(NEON_DIRECTIVES);
+    fx.inline_asm.push_str(ARM_FEATURE_DIRECTIVES);
     codegen_inline_asm_inner(
         fx,
         &[InlineAsmTemplatePiece::String(instructions.into())],

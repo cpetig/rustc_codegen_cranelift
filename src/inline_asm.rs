@@ -15,6 +15,17 @@ use target_lexicon::BinaryFormat;
 
 use crate::prelude::*;
 
+/// Makes the assembler accept the Neon and CRC instructions of all 32-bit Arm cores, even if the
+/// target itself doesn't have them, as they can be used after detecting them at runtime.
+///
+/// Unlike `.arch`, `.object_arch` is the architecture which the object file asks for.
+pub(crate) const ARM_FEATURE_DIRECTIVES: &str = "
+.arch armv8.6-a
+.object_arch armv7
+.fpu crypto-neon-fp-armv8
+.arch_extension fp16
+";
+
 pub(crate) enum CInlineAsmOperand<'tcx> {
     In {
         reg: InlineAsmRegOrRegClass,
@@ -559,6 +570,16 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
         let binary_format = crate::target_tuple(self.tcx.sess).binary_format;
 
         let mut generated_asm = String::new();
+        if self.arch == InlineAsmArch::Arm
+            && self
+                .tcx
+                .codegen_fn_attrs(self.enclosing_def_id)
+                .target_features
+                .iter()
+                .any(|feature| matches!(feature.name.as_str(), "neon" | "crc"))
+        {
+            generated_asm.push_str(ARM_FEATURE_DIRECTIVES);
+        }
         match binary_format {
             // `@` starts a comment in Arm assembly.
             BinaryFormat::Elf if self.arch == InlineAsmArch::Arm => {
