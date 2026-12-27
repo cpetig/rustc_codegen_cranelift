@@ -437,6 +437,9 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         if is_arm_soft_float(&sess.target) {
             isa_builder.enable("soft_float").unwrap();
         }
+        if has_feature("+neon") {
+            isa_builder.enable("has_neon").unwrap();
+        }
         // The FPU of the Cortex-M4F and M33 only has single precision.
         if has_feature("+vfp4d16sp") || has_feature("+fp-armv8d16sp") {
             isa_builder.set("has_fp64", "false").unwrap();
