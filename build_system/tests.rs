@@ -164,7 +164,7 @@ const BASE_SYSROOT_SUITE: &[TestCase] = &[
         let mut target_compiler = runner.target_compiler.clone();
         // coretests and alloctests produce a bunch of warnings. When running
         // in rust's CI warnings are denied, so we have to override that here.
-        target_compiler.rustflags.push("--cap-lints=allow".to_owned());
+        target_compiler.rustflags.push(cap_lints(&target_compiler.target));
         // The standard library may have been compiled with -Zrandomize-layout.
         target_compiler.rustflags.extend(["--cfg".to_owned(), "randomized_layouts".to_owned()]);
 
@@ -525,7 +525,8 @@ pub(crate) fn run_tests(
         if run_extended_sysroot {
             // Rust's build system denies a couple of lints that trigger on several of the test
             // projects. Changing the code to fix them is not worth it, so just silence all lints.
-            runner.target_compiler.rustflags.push("--cap-lints=allow".to_owned());
+            let cap_lints = cap_lints(&runner.target_compiler.target);
+            runner.target_compiler.rustflags.push(cap_lints);
             runner.run_testsuite(EXTENDED_SYSROOT_SUITE);
         } else {
             eprintln!("[SKIP] extended_sysroot tests");
@@ -699,4 +700,11 @@ impl<'a> TestRunner<'a> {
 
         run_test_cmd(cmd);
     }
+}
+
+/// The option to silence lints. Cargo needs the warning that a target doesn't support dynamic
+/// libraries, so for musl only make sure that no lint is an error.
+fn cap_lints(target: &str) -> String {
+    let level = if target.contains("musl") { "warn" } else { "allow" };
+    format!("--cap-lints={level}")
 }

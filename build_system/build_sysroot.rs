@@ -131,6 +131,8 @@ pub(crate) fn build_sysroot(
 struct SysrootTarget {
     tuple: String,
     libs: Vec<PathBuf>,
+    /// The directory with start-up files and the C library for statically linked programs.
+    self_contained: Option<PathBuf>,
 }
 
 impl SysrootTarget {
@@ -144,6 +146,15 @@ impl SysrootTarget {
 
         for lib in &self.libs {
             try_hard_link(lib, target_rustlib_lib.join(lib.file_name().unwrap()));
+        }
+
+        if let Some(self_contained) = &self.self_contained {
+            let target_dir = target_rustlib_lib.join("self-contained");
+            fs::create_dir_all(&target_dir).unwrap();
+            for file in fs::read_dir(self_contained).unwrap() {
+                let file = file.unwrap();
+                try_hard_link(file.path(), target_dir.join(file.file_name()));
+            }
         }
     }
 }
@@ -159,7 +170,9 @@ fn build_sysroot_for_target(
     config: &SysrootConfig,
 ) -> SysrootTarget {
     match config.sysroot_kind {
-        SysrootKind::None => SysrootTarget { tuple: compiler.target, libs: vec![] },
+        SysrootKind::None => {
+            SysrootTarget { tuple: compiler.target, libs: vec![], self_contained: None }
+        }
         SysrootKind::Llvm => build_llvm_sysroot_for_target(compiler),
         SysrootKind::Clif => {
             build_clif_sysroot_for_target(dirs, compiler, cg_clif_dylib_path, config)
@@ -170,7 +183,8 @@ fn build_sysroot_for_target(
 fn build_llvm_sysroot_for_target(compiler: Compiler) -> SysrootTarget {
     let default_sysroot = crate::rustc_info::get_default_sysroot(&compiler.rustc);
 
-    let mut target_libs = SysrootTarget { tuple: compiler.target, libs: vec![] };
+    let mut target_libs =
+        SysrootTarget { tuple: compiler.target, libs: vec![], self_contained: None };
 
     for entry in fs::read_dir(
         default_sysroot.join("lib").join("rustlib").join(&target_libs.tuple).join("lib"),
@@ -205,7 +219,8 @@ fn build_clif_sysroot_for_target(
     cg_clif_dylib_path: &CodegenBackend,
     config: &SysrootConfig,
 ) -> SysrootTarget {
-    let mut target_libs = SysrootTarget { tuple: compiler.target.clone(), libs: vec![] };
+    let mut target_libs =
+        SysrootTarget { tuple: compiler.target.clone(), libs: vec![], self_contained: None };
 
     let build_dir = STANDARD_LIBRARY.target_dir(dirs).join(&compiler.target).join("dist");
 
@@ -218,6 +233,15 @@ fn build_clif_sysroot_for_target(
         // Cleanup the build dir, but keep the incremental cache for faster
         // recompilation as it is not affected by changes in cg_clif.
         ensure_empty_dir(&build_dir.join("build"));
+    }
+
+    // The linker needs the C library that comes with Rust.
+    let self_contained = get_default_sysroot(&compiler.rustc)
+        .join("lib/rustlib")
+        .join(&compiler.target)
+        .join("lib/self-contained");
+    if compiler.target.contains("musl") && self_contained.exists() {
+        target_libs.self_contained = Some(self_contained);
     }
 
     // Build sysroot

@@ -31,6 +31,18 @@ impl Compiler {
                     "/usr/aarch64-linux-gnu".to_owned(),
                 ];
             }
+            "armv7-unknown-linux-musleabi" => {
+                // We are cross-compiling for 32-bit Arm without floating-point registers. Use the
+                // linker and C library that come with Rust and run tests in qemu.
+                for flags in [&mut self.rustflags, &mut self.rustdocflags] {
+                    flags.extend([
+                        "-Clinker=rust-lld".to_owned(),
+                        "-Clinker-flavor=ld.lld".to_owned(),
+                        "-Clink-self-contained=yes".to_owned(),
+                    ]);
+                }
+                self.runner = vec!["qemu-arm".to_owned()];
+            }
             "armv7-unknown-linux-gnueabihf" | "thumbv7neon-unknown-linux-gnueabihf" => {
                 // We are cross-compiling for 32-bit Arm. Use the correct linker and run tests in qemu.
                 self.rustflags.push("-Clinker=arm-linux-gnueabihf-gcc".to_owned());
