@@ -94,7 +94,7 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
                     any_input_uninhabited = true;
                     None
                 } else {
-                    let value = value.load_scalar(fx);
+                    let value = asm_operand_value(fx, value);
                     Some(CInlineAsmOperand::In { reg, value })
                 }
             }
@@ -109,7 +109,7 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
                     any_input_uninhabited = true;
                     None
                 } else {
-                    let in_value = in_value.load_scalar(fx);
+                    let in_value = asm_operand_value(fx, in_value);
                     Some(CInlineAsmOperand::InOut {
                         reg,
                         _late: late,
@@ -931,12 +931,7 @@ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
     }
 
     /// Store `reg` to or load it from the operand block, which r6 points to.
-    fn move_arm_register(
-        generated_asm: &mut String,
-        store: bool,
-        reg: InlineAsmReg,
-        offset: Size,
-    ) {
+    fn move_arm_register(generated_asm: &mut String, store: bool, reg: InlineAsmReg, offset: Size) {
         let InlineAsmReg::Arm(reg) = reg else { unreachable!() };
         let offset = offset.bytes();
         let name = reg.name();
@@ -971,7 +966,9 @@ fn call_inline_asm<'tcx>(
             &Signature {
                 call_conv: CallConv::SystemV,
                 params: vec![AbiParam::new(fx.pointer_type)],
-                returns: vec![], ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) },
+                returns: vec![],
+                ..Signature::new(cranelift_codegen::isa::CallConv::SystemV)
+            },
         )
         .unwrap();
     let inline_asm_func = fx.module.declare_func_in_func(inline_asm_func, fx.bcx.func);
@@ -992,6 +989,13 @@ fn call_inline_asm<'tcx>(
     fx.bcx.ins().call(inline_asm_func, &[stack_slot_addr]);
 
     for (offset, place) in outputs {
+        // Not all backends support vectors of 64 bits.
+        if place.layout().ty.is_simd() && place.layout().size.bytes() == 8 {
+            let slot = stack_slot.offset(fx, i32::try_from(offset.bytes()).unwrap().into());
+            place.write_cvalue(fx, CValue::by_ref(slot, place.layout()));
+            continue;
+        }
+
         let ty = if place.layout().ty.is_simd() {
             let (lane_count, lane_type) = place.layout().ty.simd_size_and_type(fx.tcx);
             asm_clif_type(fx, lane_type).unwrap().by(lane_count.try_into().unwrap()).unwrap()
@@ -1004,6 +1008,20 @@ fn call_inline_asm<'tcx>(
             MemFlagsData::trusted(),
         );
         place.write_cvalue(fx, CValue::by_val(value, place.layout()));
+    }
+}
+
+/// The value to store in the operand block for `value`.
+pub(crate) fn asm_operand_value<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    value: CValue<'tcx>,
+) -> Value {
+    if value.layout().ty.is_simd() && value.layout().size.bytes() == 8 {
+        // Not all backends support vectors of 64 bits.
+        let (ptr, _) = value.force_stack(fx);
+        ptr.load(fx, types::F64, MemFlagsData::new().with_notrap())
+    } else {
+        value.load_scalar(fx)
     }
 }
 
