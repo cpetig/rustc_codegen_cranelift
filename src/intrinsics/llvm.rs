@@ -15,7 +15,7 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
         return llvm_aarch64::codegen_aarch64_llvm_intrinsic_call(fx, intrinsic, args, ret, target);
     }
     if intrinsic.starts_with("llvm.arm.") {
-        return llvm_arm::codegen_arm_llvm_intrinsic_call(fx, intrinsic, args, target);
+        return llvm_arm::codegen_arm_llvm_intrinsic_call(fx, intrinsic, args, ret, target);
     }
     if intrinsic.starts_with("llvm.x86") {
         return llvm_x86::codegen_x86_llvm_intrinsic_call(fx, intrinsic, args, ret, target, span);
@@ -57,11 +57,19 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             );
         }
 
-        "llvm.fptosi.sat.v4i32.v4f32" => {
+        _ if intrinsic.starts_with("llvm.fptosi.sat.v")
+            || intrinsic.starts_with("llvm.fptoui.sat.v") =>
+        {
             intrinsic_args!(fx, args => (a); intrinsic);
 
-            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, lane| {
-                fx.bcx.ins().fcvt_to_sint_sat(types::I32, lane)
+            let signedness = if intrinsic.starts_with("llvm.fptosi") {
+                Signedness::Signed
+            } else {
+                Signedness::Unsigned
+            };
+            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, res_lane_ty, lane| {
+                let res_ty = fx.clif_type(res_lane_ty).unwrap();
+                clif_int_or_float_cast(fx, lane, Signedness::Signed, res_ty, signedness)
             });
         }
 
@@ -69,7 +77,9 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
             intrinsic_args!(fx, args => (v); intrinsic);
 
             simd_for_each_lane(fx, v, ret, &|fx, _lane_ty, _res_lane_ty, lane| {
-                fx.bcx.ins().nearest(lane)
+                codegen_f16_f128::maybe_with_f16_to_f32(fx, lane, |fx, lane| {
+                    fx.bcx.ins().nearest(lane)
+                })
             });
         }
 
