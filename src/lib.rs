@@ -186,9 +186,12 @@ impl CodegenBackend for CraneliftCodegenBackend {
                     || sess.target.llvm_target.starts_with("thumbv7m")
                     || sess.target.llvm_target.starts_with("thumbv8m");
                 let profile = if mclass { "mclass" } else { "aclass" };
-                ["fpregs", "vfp2", "v7", "v6t2", "v6k", "v6", "v5te", "thumb2", "dsp", profile]
+                ["v7", "v6t2", "v6k", "v6", "v5te", "thumb2", "dsp", profile]
                     .into_iter()
                     .chain(is_arm_thumb(&sess.target).then_some("thumb-mode"))
+                    .chain(
+                        (!is_arm_soft_float(&sess.target)).then_some(["fpregs", "vfp2"]).into_iter().flatten(),
+                    )
                     // Needed to pass vectors by value.
                     .chain(sess.target.llvm_target.starts_with("thumbv7neon").then_some("neon"))
                     .map(Symbol::intern)
@@ -431,6 +434,9 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
         if is_arm_thumb(&sess.target) {
             isa_builder.enable("thumb_mode").unwrap();
         }
+        if is_arm_soft_float(&sess.target) {
+            isa_builder.enable("soft_float").unwrap();
+        }
         // The FPU of the Cortex-M4F and M33 only has single precision.
         if has_feature("+vfp4d16sp") || has_feature("+fp-armv8d16sp") {
             isa_builder.set("has_fp64", "false").unwrap();
@@ -448,6 +454,11 @@ fn is_arm_thumb(target: &rustc_target::spec::Target) -> bool {
     target.arch == Arch::Arm
         && (target.llvm_target.starts_with("thumb")
             || target.features.split(',').any(|feat| feat == "+thumb-mode"))
+}
+
+/// Whether this is a 32-bit Arm target whose code doesn't use floating-point registers.
+fn is_arm_soft_float(target: &rustc_target::spec::Target) -> bool {
+    target.arch == Arch::Arm && target.llvm_floatabi == Some(rustc_target::spec::FloatAbi::Soft)
 }
 
 /// This is the entrypoint for a hot plugged rustc_codegen_cranelift

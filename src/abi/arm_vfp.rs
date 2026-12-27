@@ -67,7 +67,10 @@ pub(super) fn arm_param_order<'tcx>(
     tcx: TyCtxt<'tcx>,
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
 ) -> Option<Vec<ArmParam>> {
-    if tcx.sess.target.arch != Arch::Arm || is_arm_base_aapcs(tcx, fn_abi) {
+    if tcx.sess.target.arch != Arch::Arm
+        || is_arm_base_aapcs(tcx, fn_abi)
+        || crate::is_arm_soft_float(&tcx.sess.target)
+    {
         return None;
     }
 
