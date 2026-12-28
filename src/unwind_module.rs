@@ -53,6 +53,11 @@ impl UnwindModule<ObjectModule> {
         self.unwind_context.use_arm_ehabi(eh_personality);
     }
 
+    /// Write `.debug_frame` for the debugger, as 32-bit Arm has no `.eh_frame`.
+    pub(crate) fn use_arm_debug_frame(&mut self) {
+        self.unwind_context.use_arm_debug_frame(self.module.isa());
+    }
+
     /// Also returns the sections with unwind tables that belong to a certain section with functions.
     pub(crate) fn finish(self) -> (ObjectProduct, FxHashMap<SectionId, Vec<SectionId>>) {
         let mut product = self.module.finish();

@@ -25,7 +25,7 @@ use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{InstantiationMode, MonoItem, MonoItemData, Visibility};
 use rustc_session::Session;
-use rustc_session::config::OutputFilenames;
+use rustc_session::config::{DebugInfo, OutputFilenames};
 use rustc_session::output::OutputType;
 use rustc_span::Symbol;
 use rustc_target::spec::{Arch, BinaryFormat};
@@ -77,6 +77,9 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
         tcx.sess.target.arch == Arch::Arm && tcx.sess.target.binary_format == BinaryFormat::Elf;
     if is_arm_elf && tcx.sess.must_emit_unwind_tables() {
         module.use_arm_ehabi(&eh_personality);
+    }
+    if is_arm_elf && tcx.sess.opts.debuginfo != DebugInfo::None {
+        module.use_arm_debug_frame();
     }
 
     let producer = crate::debuginfo::producer(tcx.sess);

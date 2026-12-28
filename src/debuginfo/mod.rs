@@ -15,7 +15,7 @@ use gimli::write::{
     Address, AttributeValue, DwarfUnit, Expression, FileId, LineProgram, LineString, Range,
     RangeList, UnitEntryId,
 };
-use gimli::{AArch64, Encoding, Format, LineEncoding, Register, RiscV, RunTimeEndian, X86_64};
+use gimli::{AArch64, Arm, Encoding, Format, LineEncoding, Register, RiscV, RunTimeEndian, X86_64};
 use indexmap::IndexSet;
 use rustc_codegen_ssa::debuginfo::type_names;
 use rustc_hir::def::DefKind;
@@ -95,6 +95,7 @@ impl DebugContext {
 
         let stack_pointer_register = match isa.triple().architecture {
             target_lexicon::Architecture::Aarch64(_) => AArch64::SP,
+            target_lexicon::Architecture::Arm(_) => Arm::R13,
             target_lexicon::Architecture::Riscv64(_) => RiscV::SP,
             target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::X86_64h => {
                 X86_64::RSP

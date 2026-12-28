@@ -2,7 +2,7 @@ use cranelift_module::{DataId, FuncId};
 use cranelift_object::ObjectProduct;
 use gimli::SectionId;
 use object::write::{Relocation, StandardSection, StandardSegment};
-use object::{RelocationEncoding, RelocationFlags, SectionKind};
+use object::{Architecture, RelocationEncoding, RelocationFlags, SectionKind};
 use rustc_data_structures::fx::FxHashMap;
 
 use crate::debuginfo::{DebugReloc, DebugRelocName};
@@ -74,7 +74,12 @@ impl WriteDebugInfo for ObjectProduct {
                     self.data_symbol(DataId::from_u32(id & !(1 << 31)))
                 };
                 if use_section_symbol {
-                    self.object.symbol_section_and_offset(symbol_id).unwrap_or((symbol_id, 0))
+                    let (symbol, offset) =
+                        self.object.symbol_section_and_offset(symbol_id).unwrap_or((symbol_id, 0));
+                    // The address of a Thumb function has bit 0 set, but not that of its code.
+                    let is_arm_func =
+                        id & 1 << 31 == 0 && self.object.architecture() == Architecture::Arm;
+                    (symbol, if is_arm_func { offset & !1 } else { offset })
                 } else {
                     (symbol_id, 0)
                 }

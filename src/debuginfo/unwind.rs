@@ -3,10 +3,10 @@
 use cranelift_codegen::MachExceptionHandler;
 use cranelift_codegen::ir::Endianness;
 use cranelift_codegen::isa::TargetIsa;
-use cranelift_codegen::isa::unwind::UnwindInfo;
+use cranelift_codegen::isa::unwind::{UnwindInfo, UnwindInfoKind};
 use cranelift_module::DataId;
 use cranelift_object::ObjectProduct;
-use gimli::write::{Address, CieId, EhFrame, FrameTable, Section};
+use gimli::write::{Address, CieId, DebugFrame, EhFrame, FrameTable, Section};
 use gimli::{Encoding, Format, RunTimeEndian};
 use object::write::SectionId;
 
@@ -25,8 +25,10 @@ pub(crate) struct UnwindContext {
     endian: RunTimeEndian,
     frame_table: FrameTable,
     cie_id: Option<CieId>,
-    /// Used instead of `frame_table` for 32-bit Arm, if unwind tables are needed.
+    /// Used instead of `.eh_frame` for 32-bit Arm, if unwind tables are needed.
     ehabi_tables: Option<EhabiTables>,
+    /// Only used for 32-bit Arm: put `frame_table` into `.debug_frame`.
+    debug_frame: bool,
 }
 
 impl UnwindContext {
@@ -37,7 +39,12 @@ impl UnwindContext {
         };
         let mut frame_table = FrameTable::default();
 
-        let cie_id = if let Some(mut cie) = module.isa().create_systemv_cie() {
+        // 32-bit Arm doesn't use `.eh_frame`.
+        let is_arm =
+            matches!(module.isa().triple().architecture, target_lexicon::Architecture::Arm(_));
+        let cie = if is_arm { None } else { module.isa().create_systemv_cie() };
+
+        let cie_id = if let Some(mut cie) = cie {
             let ptr_encoding = if pic_eh_frame {
                 gimli::DwEhPe(gimli::DW_EH_PE_pcrel.0 | gimli::DW_EH_PE_sdata4.0)
             } else {
@@ -86,7 +93,9 @@ impl UnwindContext {
                                 AbiParam::new(module.target_config().pointer_type()),
                             ],
                             returns: vec![AbiParam::new(types::I32)],
-                            call_conv: module.target_config().default_call_conv, ..Signature::new(cranelift_codegen::isa::CallConv::SystemV) },
+                            call_conv: module.target_config().default_call_conv,
+                            ..Signature::new(cranelift_codegen::isa::CallConv::SystemV)
+                        },
                     )
                     .unwrap();
 
@@ -115,11 +124,16 @@ impl UnwindContext {
             None
         };
 
-        UnwindContext { endian, frame_table, cie_id, ehabi_tables: None }
+        UnwindContext { endian, frame_table, cie_id, ehabi_tables: None, debug_frame: false }
     }
 
     pub(crate) fn use_arm_ehabi(&mut self, eh_personality: &str) {
         self.ehabi_tables = Some(EhabiTables::new(eh_personality));
+    }
+
+    pub(crate) fn use_arm_debug_frame(&mut self, isa: &dyn TargetIsa) {
+        self.cie_id = Some(self.frame_table.add_cie(isa.create_systemv_cie().unwrap()));
+        self.debug_frame = true;
     }
 
     pub(crate) fn add_function(
@@ -135,6 +149,17 @@ impl UnwindContext {
             // The object crate doesn't currently support DW_GNU_EH_PE_absptr, which macOS
             // requires for unwinding tables. See gimli-rs/object#415.
             return;
+        }
+
+        if self.debug_frame {
+            let unwind_info = context
+                .compiled_code()
+                .unwrap()
+                .create_unwind_info_of_kind(module.isa(), UnwindInfoKind::SystemV)
+                .unwrap();
+            let Some(UnwindInfo::SystemV(unwind_info)) = unwind_info else { unreachable!() };
+            let fde = unwind_info.to_fde(address_for_func(func_id));
+            self.frame_table.add_fde(self.cie_id.unwrap(), fde);
         }
 
         if let Some(ehabi_tables) = &mut self.ehabi_tables {
@@ -207,23 +232,30 @@ impl UnwindContext {
     /// Writes the unwind tables. Returns the sections with tables that belong to a certain section
     /// with functions.
     pub(crate) fn emit(self, product: &mut ObjectProduct) -> FxHashMap<SectionId, Vec<SectionId>> {
-        if let Some(ehabi_tables) = self.ehabi_tables {
-            return ehabi_tables.emit(product, self.endian == RunTimeEndian::Big);
-        }
+        let writer = super::emit::WriterRelocate::new(self.endian);
+        let (id, writer) = if self.debug_frame {
+            let mut debug_frame = DebugFrame::from(writer);
+            self.frame_table.write_debug_frame(&mut debug_frame).unwrap();
+            (debug_frame.id(), debug_frame.0)
+        } else {
+            let mut eh_frame = EhFrame::from(writer);
+            self.frame_table.write_eh_frame(&mut eh_frame).unwrap();
+            (eh_frame.id(), eh_frame.0)
+        };
 
-        let mut eh_frame = EhFrame::from(super::emit::WriterRelocate::new(self.endian));
-        self.frame_table.write_eh_frame(&mut eh_frame).unwrap();
-
-        if !eh_frame.0.writer.slice().is_empty() {
-            let id = eh_frame.id();
-            let section_id = product.add_debug_section(id, eh_frame.0.writer.into_vec());
+        if !writer.writer.slice().is_empty() {
+            let section_id = product.add_debug_section(id, writer.writer.into_vec());
             let mut section_map = FxHashMap::default();
             section_map.insert(id, section_id);
 
             let use_section_symbol = product.object.format() != object::BinaryFormat::MachO;
-            for reloc in &eh_frame.0.relocs {
+            for reloc in &writer.relocs {
                 product.add_debug_reloc(&section_map, &section_id, reloc, use_section_symbol);
             }
+        }
+
+        if let Some(ehabi_tables) = self.ehabi_tables {
+            return ehabi_tables.emit(product, self.endian == RunTimeEndian::Big);
         }
 
         FxHashMap::default()
